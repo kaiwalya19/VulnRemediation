@@ -1,86 +1,100 @@
 # VulnRemediation
 
-A reference implementation of an LLM-assisted vulnerability remediation workflow.
+A reference implementation of an analyst-reviewed, LLM-assisted vulnerability
+remediation workflow using synthetic demonstration data.
 
-> **Scope:** this is a demonstration built on synthetic data. It contains no employer or client code or data, and it is not a production system.
+> **Important:** This is a reference/demo project, not a production security
+> product. The included classifier and risk model train on synthetic data. They
+> are not calibrated and must not drive production security decisions. This tool
+> generates recommendations and ticket payloads; it does not execute patches.
 
 ![Workflow](docs/workflow.png)
 
-## How it works
+## Workflow
 
-| Stage | Code | In this demo |
+| Stage | Implementation | Current behavior |
 | --- | --- | --- |
-| Ingest | `ingest.py` | Reads a JSON export in place of a live Qualys API |
-| Classify | `models.py` | TF-IDF and logistic regression |
-| Score risk | `models.py` | XGBoost on CVSS, exposure, exploit and asset criticality |
-| Analyze | `rag.py` | LangChain retriever over local notes; optional Claude generation |
-| Assign | `tickets.py` | Builds a ticket; creates it in ServiceNow only with `--send` |
+| Ingest | `vulnremediation/ingest.py` | Validates a bounded JSON scanner export |
+| Classify | `models.py` | TF-IDF + logistic regression trained on synthetic examples |
+| Risk indicator | `models.py` | XGBoost trained on synthetic rule-generated labels |
+| Analyze | `rag.py` | TF-IDF retrieval over local Markdown; optional Claude generation |
+| Recommend | `tickets.py` | Builds a human-review-first ticket |
+| Integrate | ServiceNow Table API | Explicit opt-in via `--send`; pre-create correlation lookup |
 
-The trigger here is a manual command (or a CI run). Low-confidence classifications, and findings with no matching guidance, go to **Security Triage** for a person to review.
+Low-confidence classifications and findings without matching guidance are routed to
+**Security Triage**. All recommendations require analyst verification.
 
 ## Quick start
 
-Requires Python 3.10 or later.
+Python 3.10+ is required.
 
 ```bash
 python -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
+# Windows PowerShell: .venv\\Scripts\\Activate.ps1
+# macOS/Linux:
+source .venv/bin/activate
+python -m pip install --upgrade pip
 pip install -r requirements.txt
 python -m vulnremediation.pipeline
+python -m pytest -q
 ```
 
-The run prints one line per ticket and writes the full tickets to `tickets.json`.
-
-## Use your own findings
+The demo writes `tickets.json`. To use another findings file:
 
 ```bash
-python -m vulnremediation.pipeline --findings my_findings.json --out my_tickets.json
+python -m vulnremediation.pipeline --findings data/findings.json --out output/tickets.json
 ```
 
-Each record needs `id`, `title`, `description`, `cvss` (0-10), `internet_facing`, `exploit_available` (both true/false), `asset_criticality` (1-5) and `asset`. See `data/findings.json`.
+Each finding requires: `id`, `title`, `description`, `cvss` (0–10),
+`internet_facing` (boolean), `exploit_available` (boolean),
+`asset_criticality` (integer 1–5), and `asset`. Duplicate IDs and unknown
+fields are rejected. See `data/findings.json`.
 
-Add remediation notes as `.md` files in `data/knowledge/`.
+## Optional Claude guidance
 
-## Optional: Claude-generated guidance
-
-Without this, the retrieved note is used as the guidance.
+Only enable this after data-owner approval. Finding text and retrieved knowledge
+are sent to the configured external provider.
 
 ```bash
 pip install langchain-anthropic
-export ANTHROPIC_API_KEY=...
-export LLM_MODEL=...             # a model name available to your account
+# Set ANTHROPIC_API_KEY and LLM_MODEL in your environment.
 ```
 
-This sends finding titles, descriptions and notes to an external API. Do not use it with confidential data without approval.
+## Optional ServiceNow integration
 
-## Optional: create ServiceNow incidents
+The integration is disabled by default and requires explicit `--send`. Start with
+a developer instance and a dedicated least-privilege integration account.
+
+Copy `.env.example` to `.env` and set the environment variables in your shell
+(or use an approved secrets manager). Do not commit real credentials.
+
+Before writes, configure `SNOW_CORRELATION_FIELD` to a unique, indexed field in
+your target incident table. The client checks for an existing incident before
+creation and fails closed if the lookup fails. The lookup is not an atomic
+uniqueness guarantee; a unique database constraint is required to prevent races.
 
 ```bash
-export SNOW_URL=https://your-dev-instance.service-now.com
-export SNOW_USER=...
-export SNOW_PASSWORD=...
+python -m vulnremediation.pipeline --dry-run-send
 python -m vulnremediation.pipeline --send
 ```
 
-Use a developer instance. `assignment_group` values are group names; your instance may need matching groups. Running twice creates duplicate incidents.
+Read [the production readiness guide](docs/PRODUCTION_READINESS.md) and
+[architecture notes](docs/architecture.md) before connecting a real instance.
 
-## Tests
+## CI
 
-```bash
-python -m pytest
-```
+GitHub Actions runs tests across Python 3.10–3.12, executes the offline demo,
+and audits dependencies. External integrations are not used in CI.
 
-GitHub Actions runs the tests and the demo on each push and pull request.
+## Production-readiness status
 
-## Limitations
+This repository is **not production-ready yet**. Remaining work includes a
+representative labeled dataset, evaluation/calibration, versioned model artifacts,
+real scanner adapters, durable state and job orchestration, atomic ServiceNow
+idempotency, analyst approvals, monitoring, audit retention and formal security
+review. See the production readiness guide.
 
-- The classifier and risk model train at startup on rule-generated synthetic data, so their outputs show the flow, not real accuracy.
-- Retrieval returns only the closest note, using keyword similarity.
-- LLM guidance must be verified by a person before use.
-- The ServiceNow client is tested with a fake connection, not a live instance.
+## Data handling
 
-## Possible next steps
-
-- A scanner API adapter for ingestion
-- A labeled evaluation set for classification and retrieval
-- Duplicate detection before ticket creation
+Use synthetic or explicitly approved sanitized data. Never commit credentials,
+tokens, customer data, scanner exports or confidential remediation content.

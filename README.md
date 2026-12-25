@@ -1,100 +1,46 @@
 # VulnRemediation
 
-A reference implementation of an analyst-reviewed, LLM-assisted vulnerability
-remediation workflow using synthetic demonstration data.
+An analyst-reviewed, LLM-assisted vulnerability remediation demo. Import findings from JSON/CSV, filter them, and generate remediation guidance manually or using an automatic filter rule.
 
-> **Important:** This is a reference/demo project, not a production security
-> product. The included classifier and risk model train on synthetic data. They
-> are not calibrated and must not drive production security decisions. This tool
-> generates recommendations and ticket payloads; it does not execute patches.
+> **Safety:** recommendations are advisory. This app does not execute patches or shell commands. Automatic mode means automatically generating recommendations for findings that match your chosen filters; it does not mean automatic system changes or ServiceNow writes.
 
-![Workflow](docs/workflow.png)
-
-## Workflow
-
-| Stage | Implementation | Current behavior |
-| --- | --- | --- |
-| Ingest | `vulnremediation/ingest.py` | Validates a bounded JSON scanner export |
-| Classify | `models.py` | TF-IDF + logistic regression trained on synthetic examples |
-| Risk indicator | `models.py` | XGBoost trained on synthetic rule-generated labels |
-| Analyze | `rag.py` | TF-IDF retrieval over local Markdown; optional Claude generation |
-| Recommend | `tickets.py` | Builds a human-review-first ticket |
-| Integrate | ServiceNow Table API | Explicit opt-in via `--send`; pre-create correlation lookup |
-
-Low-confidence classifications and findings without matching guidance are routed to
-**Security Triage**. All recommendations require analyst verification.
-
-## Quick start
-
-Python 3.10+ is required.
+## Launch the interactive app
 
 ```bash
 python -m venv .venv
 # Windows PowerShell: .venv\\Scripts\\Activate.ps1
-# macOS/Linux:
-source .venv/bin/activate
-python -m pip install --upgrade pip
 pip install -r requirements.txt
-python -m vulnremediation.pipeline
-python -m pytest -q
+streamlit run app.py
 ```
 
-The demo writes `tickets.json`. To use another findings file:
+Upload a JSON array or CSV file. Required normalized fields are:
+`id`, `title`, `description`, `cvss`, `internet_facing`,
+`exploit_available`, `asset_criticality` (1–5), and `asset`.
 
-```bash
-python -m vulnremediation.pipeline --findings data/findings.json --out output/tickets.json
-```
+CSV accepts common aliases such as `finding_id`, `qid`, `name`,
+`cvss_score`, `hostname`, `ip`, `is_exploitable`, and `criticality`.
+Boolean values may be true/false, yes/no or 1/0. A sample is in
+`data/findings.csv`.
 
-Each finding requires: `id`, `title`, `description`, `cvss` (0–10),
-`internet_facing` (boolean), `exploit_available` (boolean),
-`asset_criticality` (integer 1–5), and `asset`. Duplicate IDs and unknown
-fields are rejected. See `data/findings.json`.
+## Manual and automatic recommendation modes
 
-## Optional Claude guidance
+- **Manual:** select individual findings and click **Generate remediation**.
+- **Automatic by filters:** choose severities and optional internet-facing/exploit filters, then enable **Generate for matching findings**. The app generates recommendations for the matching imported rows during that app session.
+- **Review:** inspect recommendation, knowledge sources, priority and suggested assignment. Export generated recommendations as JSON.
 
-Only enable this after data-owner approval. Finding text and retrieved knowledge
-are sent to the configured external provider.
+## LLM configuration
 
+By default the app uses local Markdown guidance from `data/knowledge`. To enable Claude:
 ```bash
 pip install langchain-anthropic
-# Set ANTHROPIC_API_KEY and LLM_MODEL in your environment.
+# Set ANTHROPIC_API_KEY and LLM_MODEL in your environment before starting Streamlit.
 ```
+Only approved finding data is sent to the configured provider. Review provider retention and data residency terms before using real scanner exports.
 
-## Optional ServiceNow integration
+## ServiceNow
 
-The integration is disabled by default and requires explicit `--send`. Start with
-a developer instance and a dedicated least-privilege integration account.
+The existing CLI ServiceNow integration remains explicit opt-in only. The Streamlit workflow does not create incidents or execute remediation. See `docs/PRODUCTION_READINESS.md` before connecting real systems.
 
-Copy `.env.example` to `.env` and set the environment variables in your shell
-(or use an approved secrets manager). Do not commit real credentials.
+## Limitations
 
-Before writes, configure `SNOW_CORRELATION_FIELD` to a unique, indexed field in
-your target incident table. The client checks for an existing incident before
-creation and fails closed if the lookup fails. The lookup is not an atomic
-uniqueness guarantee; a unique database constraint is required to prevent races.
-
-```bash
-python -m vulnremediation.pipeline --dry-run-send
-python -m vulnremediation.pipeline --send
-```
-
-Read [the production readiness guide](docs/PRODUCTION_READINESS.md) and
-[architecture notes](docs/architecture.md) before connecting a real instance.
-
-## CI
-
-GitHub Actions runs tests across Python 3.10–3.12, executes the offline demo,
-and audits dependencies. External integrations are not used in CI.
-
-## Production-readiness status
-
-This repository is **not production-ready yet**. Remaining work includes a
-representative labeled dataset, evaluation/calibration, versioned model artifacts,
-real scanner adapters, durable state and job orchestration, atomic ServiceNow
-idempotency, analyst approvals, monitoring, audit retention and formal security
-review. See the production readiness guide.
-
-## Data handling
-
-Use synthetic or explicitly approved sanitized data. Never commit credentials,
-tokens, customer data, scanner exports or confidential remediation content.
+The bundled classifier and risk scorer train on synthetic examples and are not calibrated. This is a demonstration, not a production security product. Validate on representative labeled data, add authentication/RBAC, durable persistence, audit logging, approval workflows and security review before deployment.

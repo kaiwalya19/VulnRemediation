@@ -1,0 +1,7 @@
+numpy
+scikit-learn
+xgboost
+langchain-core
+pytest
+# optional, for LLM guidance:
+# langchain-anthropic

@@ -1,0 +1,62 @@
+[
+  {
+    "id": "SYN-001",
+    "title": "Outdated OpenSSL package",
+    "description": "Library with known remote code execution needs upgrade",
+    "cvss": 9.8,
+    "internet_facing": true,
+    "exploit_available": true,
+    "asset_criticality": 5,
+    "asset": "web-01"
+  },
+  {
+    "id": "SYN-002",
+    "title": "Weak TLS protocol enabled",
+    "description": "Server accepts TLS 1.0 connections",
+    "cvss": 5.3,
+    "internet_facing": true,
+    "exploit_available": false,
+    "asset_criticality": 3,
+    "asset": "gateway-02"
+  },
+  {
+    "id": "SYN-003",
+    "title": "SQL injection",
+    "description": "Web application parameter allows SQL injection",
+    "cvss": 8.6,
+    "internet_facing": true,
+    "exploit_available": true,
+    "asset_criticality": 4,
+    "asset": "portal-app"
+  },
+  {
+    "id": "SYN-004",
+    "title": "Default admin credentials",
+    "description": "Default credentials left on admin console",
+    "cvss": 7.5,
+    "internet_facing": false,
+    "exploit_available": false,
+    "asset_criticality": 2,
+    "asset": "batch-07"
+  },
+  {
+    "id": "SYN-005",
+    "title": "Kernel missing patch",
+    "description": "Operating system kernel missing security update",
+    "cvss": 6.7,
+    "internet_facing": false,
+    "exploit_available": false,
+    "asset_criticality": 3,
+    "asset": "db-03"
+  },
+  {
+    "id": "SYN-006",
+    "title": "Unusual firmware notice",
+    "description": "Printer vendor advisory about toner chip",
+    "cvss": 3.1,
+    "internet_facing": false,
+    "exploit_available": false,
+    "asset_criticality": 1,
+    "asset": "printer-09"
+  }
+]

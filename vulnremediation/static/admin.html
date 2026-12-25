@@ -1,0 +1,928 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VulnRemediation admin</title>
+<style>
+:root{
+  --bg:#0d1117; --panel:#161b22; --panel2:#1c2330; --line:#30363d; --text:#e6edf3; --muted:#8b949e;
+  --accent:#2f81f7; --ok:#3fb950; --warn:#d29922; --bad:#f85149; --purple:#a371f7; --radius:8px;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 "Segoe UI",system-ui,sans-serif}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer;background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:6px 12px}
+button:hover:not(:disabled){border-color:var(--accent)}
+button:disabled{opacity:.45;cursor:not-allowed}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+button.danger{border-color:var(--bad);color:var(--bad)}
+button.small{padding:2px 8px;font-size:12px}
+input,select,textarea{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px 8px;width:100%}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--accent)}
+textarea{resize:vertical;font-family:Consolas,monospace;font-size:13px}
+a{color:var(--accent)}
+h1,h2,h3{margin:0 0 12px;font-weight:600}
+h2{font-size:18px}
+h3{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+.hidden{display:none!important}
+.muted{color:var(--muted)}
+.mono{font-family:Consolas,monospace}
+#login{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:radial-gradient(1200px 600px at 50% 0,#132033,var(--bg))}
+#login form{width:340px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:28px}
+#login h1{font-size:20px}
+#login .err{color:var(--bad);min-height:20px;font-size:13px;margin-top:8px}
+#app{display:grid;grid-template-columns:200px 1fr;grid-template-rows:52px 1fr;min-height:100vh}
+header{grid-column:1/3;display:flex;align-items:center;gap:12px;padding:0 16px;background:var(--panel);border-bottom:1px solid var(--line)}
+header .brand{font-weight:700;letter-spacing:.02em;margin-right:auto}
+.badge{font-size:11px;padding:2px 8px;border-radius:99px;border:1px solid var(--line);color:var(--muted)}
+.badge.on{color:var(--ok);border-color:var(--ok)}
+nav{background:var(--panel);border-right:1px solid var(--line);padding:12px 8px;display:flex;flex-direction:column;gap:4px}
+nav button{text-align:left;background:none;border:none;border-radius:6px;padding:8px 12px;color:var(--muted)}
+nav button:hover{background:var(--panel2);color:var(--text)}
+nav button.active{background:var(--panel2);color:var(--text);box-shadow:inset 3px 0 0 var(--accent)}
+main{padding:20px 24px;overflow:auto;max-height:calc(100vh - 52px)}
+.view{display:none}
+.view.active{display:block}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:16px;margin-bottom:16px}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:16px}
+.tile{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:14px}
+.tile .n{font-size:26px;font-weight:700}
+.tile .l{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.05em}
+.tile.bad .n{color:var(--bad)} .tile.warn .n{color:var(--warn)} .tile.ok .n{color:var(--ok)}
+.bars .bar{display:grid;grid-template-columns:150px 1fr 36px;gap:8px;align-items:center;margin-bottom:6px;font-size:13px}
+.bars .track{background:var(--panel2);border-radius:4px;height:14px;overflow:hidden}
+.bars .fill{height:100%;background:var(--accent)}
+.bars .fill.warn{background:var(--warn)} .bars .fill.ok{background:var(--ok)} .bars .fill.bad{background:var(--bad)}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{text-align:left;color:var(--muted);font-weight:600;padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+td{padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+tbody tr:hover{background:var(--panel2)}
+tr.clickable{cursor:pointer}
+.pill{display:inline-block;font-size:11px;padding:1px 8px;border-radius:99px;border:1px solid var(--line);white-space:nowrap}
+.pill.new{color:var(--accent);border-color:var(--accent)}
+.pill.in_review{color:var(--purple);border-color:var(--purple)}
+.pill.approved{color:var(--warn);border-color:var(--warn)}
+.pill.sent{color:var(--ok);border-color:var(--ok)}
+.pill.closed{color:var(--muted)}
+.pill.p1{color:var(--bad);border-color:var(--bad);font-weight:700}
+.pill.p2{color:var(--warn);border-color:var(--warn)}
+.pill.p3{color:var(--muted)}
+.pill.review{color:var(--purple);border-color:var(--purple)}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px}
+.form-row{display:flex;flex-direction:column;gap:4px;margin-bottom:10px}
+.form-row label{font-size:12px;color:var(--muted)}
+#drawer{position:fixed;top:0;right:0;bottom:0;width:min(560px,100vw);background:var(--panel);border-left:1px solid var(--line);padding:20px;overflow:auto;transform:translateX(100%);transition:transform .18s ease;z-index:20;box-shadow:-12px 0 30px rgba(0,0,0,.4)}
+#drawer.open{transform:none}
+.timeline{list-style:none;padding:0;margin:0;font-size:12px}
+.timeline li{padding:6px 0 6px 14px;border-left:2px solid var(--line);position:relative}
+.timeline li::before{content:"";position:absolute;left:-5px;top:10px;width:8px;height:8px;border-radius:50%;background:var(--accent)}
+.notes{list-style:none;padding:0;margin:0}
+.notes li{margin-bottom:8px;background:var(--panel2);border-radius:6px;padding:8px}
+#toasts{position:fixed;bottom:16px;right:16px;display:flex;flex-direction:column;gap:8px;z-index:50}
+.toast{background:var(--panel2);border:1px solid var(--line);border-left:4px solid var(--accent);border-radius:6px;padding:10px 14px;max-width:360px;box-shadow:0 8px 20px rgba(0,0,0,.4)}
+.toast.ok{border-left-color:var(--ok)} .toast.err{border-left-color:var(--bad)} .toast.warn{border-left-color:var(--warn)}
+#modal{position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;z-index:40}
+#modal .box{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:20px;width:min(520px,94vw);max-height:92vh;overflow:auto}
+@media (max-width:800px){#app{grid-template-columns:1fr}nav{flex-direction:row;overflow:auto;border-right:none;border-bottom:1px solid var(--line)}nav button{white-space:nowrap}}
+</style>
+</head>
+<body>
+<div id="login">
+  <form id="loginForm">
+    <h1>VulnRemediation</h1>
+    <p class="muted" style="margin-top:0">Sign in to the remediation admin panel.</p>
+    <div class="form-row">
+      <label for="pw">Admin password</label>
+      <input id="pw" type="password" autocomplete="current-password" required autofocus>
+    </div>
+    <button class="primary" type="submit" style="width:100%">Sign in</button>
+    <div class="err" id="loginErr"></div>
+    <div class="muted" id="loginHint" style="font-size:12px"></div>
+  </form>
+</div>
+
+<div id="app" class="hidden">
+  <header>
+    <div class="brand">VulnRemediation</div>
+    <span class="badge" id="bLlm">LLM off</span>
+    <span class="badge" id="bSnow">ServiceNow off</span>
+    <button id="btnAnalyze" class="primary">Run pipeline</button>
+    <button id="btnLogout">Sign out</button>
+  </header>
+  <nav id="nav">
+    <button data-view="overview" class="active">Overview</button>
+    <button data-view="tickets">Tickets</button>
+    <button data-view="findings">Findings</button>
+    <button data-view="knowledge">Knowledge</button>
+    <button data-view="audit">Audit</button>
+    <button data-view="settings">Settings</button>
+  </nav>
+  <main>
+    <section class="view active" id="view-overview"></section>
+
+    <section class="view" id="view-tickets">
+      <h2>Tickets</h2>
+      <div class="panel row">
+        <select id="fStatus" style="width:130px" title="Status"></select>
+        <select id="fGroup" style="width:170px" title="Assignment group"></select>
+        <select id="fPriority" style="width:120px" title="Priority"></select>
+        <label class="row" style="gap:6px;width:auto"><input type="checkbox" id="fReview" style="width:auto"> review queue</label>
+        <input id="fQuery" placeholder="Search id, title, asset..." style="width:210px">
+        <button id="btnSend" class="primary">Send approved</button>
+        <button id="btnExportCsv">Export CSV</button>
+      </div>
+      <div class="panel" id="ticketTable"></div>
+    </section>
+
+    <section class="view" id="view-findings">
+      <h2>Findings</h2>
+      <div class="panel row">
+        <button id="btnAddFinding" class="primary">Add finding</button>
+        <button id="btnImport">Import JSON / CSV</button>
+        <button id="btnResetFindings" class="danger">Reset to data/findings.json</button>
+        <span class="muted" id="findingCount"></span>
+      </div>
+      <div class="panel" id="findingTable"></div>
+    </section>
+
+    <section class="view" id="view-knowledge">
+      <h2>Knowledge base</h2>
+      <div class="grid2">
+        <div class="panel">
+          <h3>Notes <span class="muted" id="kbCount" style="font-size:12px;font-weight:400"></span></h3>
+          <div id="noteList"></div>
+          <button id="btnNewNote" class="small" style="margin-top:8px">New note</button>
+        </div>
+        <div class="panel">
+          <h3>Editor</h3>
+          <div class="form-row"><label for="noteName">File name (e.g. tls.md)</label><input id="noteName" placeholder="lowercase-name.md"></div>
+          <div class="form-row"><label for="noteContent">Markdown</label><textarea id="noteContent" rows="14"></textarea></div>
+          <div class="row">
+            <button id="btnSaveNote" class="primary">Save note</button>
+            <button id="btnDeleteNote" class="danger">Delete</button>
+          </div>
+        </div>
+      </div>
+      <div class="panel">
+        <h3>Search the notes the pipeline would use</h3>
+        <div class="row">
+          <input id="searchQuery" placeholder="e.g. exposed TLS certificate" style="max-width:420px">
+          <button id="btnSearch">Search</button>
+        </div>
+        <div id="searchResults" style="margin-top:12px"></div>
+      </div>
+    </section>
+
+    <section class="view" id="view-audit">
+      <h2>Audit log</h2>
+      <div class="panel row">
+        <select id="auditLimit" style="width:120px">
+          <option value="50">Last 50</option>
+          <option value="100" selected>Last 100</option>
+          <option value="250">Last 250</option>
+        </select>
+        <button id="btnAuditRefresh">Refresh</button>
+      </div>
+      <div class="panel" id="auditTable"></div>
+    </section>
+
+    <section class="view" id="view-settings">
+      <h2>Settings</h2>
+      <div class="grid2">
+        <form class="panel" id="settingsForm">
+          <h3>Ticket thresholds</h3>
+          <div class="form-row"><label for="sReview">Review confidence (0 to 1)</label><input id="sReview" type="number" step="0.01" min="0" max="1"></div>
+          <div class="form-row"><label for="sHigh">High risk score (0 to 100)</label><input id="sHigh" type="number" step="1" min="0" max="100"></div>
+          <div class="form-row"><label for="sMed">Medium risk score (0 to 100)</label><input id="sMed" type="number" step="1" min="0" max="100"></div>
+          <button class="primary" type="submit">Save thresholds</button>
+          <div class="muted" style="font-size:12px;margin-top:8px">Changes apply on the next pipeline run.</div>
+        </form>
+        <div class="panel">
+          <h3>Environment</h3>
+          <div id="settingsInfo"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div id="drawer"></div>
+<div id="modal" class="hidden"></div>
+<div id="toasts"></div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const state = { overview: null, tickets: [], findings: [], notes: [], currentView: "overview", openTicket: null };
+
+function toast(message, kind = "") {
+  const node = document.createElement("div");
+  node.className = "toast " + kind;
+  node.textContent = message;
+  $("toasts").appendChild(node);
+  setTimeout(() => node.remove(), 4500);
+}
+
+async function api(path, options = {}) {
+  const init = { method: options.method || "GET", headers: {}, credentials: "same-origin" };
+  if (init.method !== "GET") init.headers["Content-Type"] = "application/json";
+  if (options.body !== undefined) init.body = JSON.stringify(options.body);
+  const response = await fetch(path, init);
+  let data = null;
+  try { data = await response.json(); } catch (error) { data = null; }
+  if (response.status === 401) {
+    showLogin();
+    throw new Error((data && data.error) || "Sign in first.");
+  }
+  if (!response.ok) throw new Error((data && data.error) || ("Request failed (" + response.status + ")"));
+  return data;
+}
+
+function showLogin(hint) {
+  $("app").classList.add("hidden");
+  $("login").classList.remove("hidden");
+  if (hint) $("loginHint").textContent = hint;
+  $("pw").value = "";
+  $("pw").focus();
+}
+
+function showApp() {
+  $("login").classList.add("hidden");
+  $("app").classList.remove("hidden");
+}
+
+$("loginForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  $("loginErr").textContent = "";
+  try {
+    await api("/api/login", { method: "POST", body: { password: $("pw").value } });
+    showApp();
+    await boot();
+  } catch (error) {
+    $("loginErr").textContent = error.message;
+  }
+});
+
+$("btnLogout").addEventListener("click", async () => {
+  try { await api("/api/logout", { method: "POST", body: {} }); } catch (error) { /* already signed out */ }
+  showLogin();
+});
+
+$("nav").addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-view]");
+  if (button) showView(button.dataset.view);
+});
+
+function showView(name) {
+  state.currentView = name;
+  document.querySelectorAll("#nav button").forEach((button) => button.classList.toggle("active", button.dataset.view === name));
+  document.querySelectorAll(".view").forEach((section) => section.classList.toggle("active", section.id === "view-" + name));
+  if (name === "overview") loadOverview();
+  if (name === "tickets") loadTickets();
+  if (name === "findings") loadFindings();
+  if (name === "knowledge") loadNotes();
+  if (name === "audit") loadAudit();
+  if (name === "settings") fillSettings();
+}
+
+async function boot() {
+  await loadOverview();
+  await Promise.all([loadTickets(), loadFindings(), loadNotes()]);
+  showView(state.currentView);
+}
+
+async function init() {
+  try {
+    const session = await api("/api/session");
+    if (session.authenticated) { showApp(); await boot(); return; }
+    showLogin(session.default_password ? "ADMIN_PASSWORD is not set: the development password is admin." : "");
+  } catch (error) {
+    showLogin(error.message);
+  }
+}
+function tile(value, label, kind = "") {
+  return '<div class="tile ' + kind + '"><div class="n">' + esc(value) + '</div><div class="l">' + esc(label) + "</div></div>";
+}
+
+function bars(counts, colors) {
+  const entries = Object.entries(counts || {});
+  const max = Math.max(1, ...entries.map((entry) => entry[1]));
+  return entries.map(([key, value]) =>
+    '<div class="bar"><span>' + esc(key) + '</span><span class="track"><span class="fill ' + (colors[key] || "") +
+    '" style="width:' + Math.round((value / max) * 100) + '%"></span></span><span>' + value + "</span></div>").join("");
+}
+
+function auditRows(entries) {
+  if (!entries || !entries.length) return '<p class="muted">Nothing yet.</p>';
+  return '<table><thead><tr><th>When</th><th>Actor</th><th>Action</th><th>Target</th><th>Detail</th></tr></thead><tbody>' +
+    entries.map((entry) => '<tr><td class="mono">' + esc(entry.at) + "</td><td>" + esc(entry.actor) + "</td><td>" +
+      esc(entry.action) + "</td><td>" + esc(entry.target) + '</td><td class="muted">' + esc(entry.detail) + "</td></tr>").join("") +
+    "</tbody></table>";
+}
+
+async function loadOverview() {
+  try {
+    state.overview = await api("/api/overview");
+  } catch (error) {
+    toast(error.message, "err");
+    return;
+  }
+  renderOverview();
+  renderConfig();
+  fillFilters();
+  fillSettings();
+}
+
+function renderOverview() {
+  const data = state.overview;
+  if (!data) return;
+  const stats = data.stats;
+  const statusColors = { new: "", in_review: "warn", approved: "warn", sent: "ok", closed: "ok" };
+  const priorityColors = { "1": "bad", "2": "warn", "3": "ok" };
+  const runs = data.runs.length
+    ? '<table><thead><tr><th>Run</th><th>When</th><th>By</th><th>Findings</th><th>Tickets</th><th>Review</th></tr></thead><tbody>' +
+      data.runs.map((run) => "<tr><td>#" + run.id + '</td><td class="mono">' + esc(run.at) + "</td><td>" + esc(run.actor) +
+        "</td><td>" + run.findings + "</td><td>" + run.tickets + "</td><td>" + run.review_queue + "</td></tr>").join("") +
+      "</tbody></table>"
+    : '<p class="muted">No runs yet. Use "Run pipeline" in the top bar.</p>';
+  $("view-overview").innerHTML =
+    "<h2>Overview</h2>" +
+    '<div class="tiles">' +
+      tile(stats.findings, "Findings") +
+      tile(stats.tickets, "Tickets") +
+      tile(stats.review_queue, "Awaiting review", stats.review_queue ? "warn" : "") +
+      tile(stats.high_risk, "High risk", stats.high_risk ? "bad" : "") +
+      tile(stats.sent, "Sent to ServiceNow", stats.sent ? "ok" : "") +
+      tile(stats.knowledge_notes, "Knowledge notes") +
+    "</div>" +
+    '<div class="grid2">' +
+      '<div class="panel bars"><h3>By status</h3>' + bars(stats.status_counts, statusColors) + "</div>" +
+      '<div class="panel bars"><h3>By priority</h3>' + bars(stats.priority_counts, priorityColors) + "</div>" +
+      '<div class="panel bars"><h3>By assignment group</h3>' + bars(stats.group_counts, {}) + "</div>" +
+      '<div class="panel"><h3>Pipeline runs</h3>' + runs + "</div>" +
+    "</div>" +
+    '<div class="panel"><h3>Recent activity</h3>' + auditRows(data.audit) + "</div>";
+}
+
+function renderConfig() {
+  const config = state.overview && state.overview.config;
+  if (!config) return;
+  $("bLlm").textContent = config.llm ? "LLM on" : "LLM off";
+  $("bLlm").className = "badge" + (config.llm ? " on" : "");
+  $("bSnow").textContent = config.servicenow ? "ServiceNow on" : "ServiceNow off";
+  $("bSnow").className = "badge" + (config.servicenow ? " on" : "");
+  $("settingsInfo").innerHTML =
+    '<table><tbody>' +
+    "<tr><th>LLM guidance</th><td>" + (config.llm ? "configured (ANTHROPIC_API_KEY, LLM_MODEL)" : 'not configured: <span class="muted">deterministic knowledge-base guidance</span>') + "</td></tr>" +
+    "<tr><th>ServiceNow</th><td>" + (config.servicenow ? "configured (SNOW_URL, SNOW_USER, SNOW_PASSWORD)" : 'not configured: <span class="muted">sending is disabled</span>') + "</td></tr>" +
+    "<tr><th>State file</th><td class=\"mono\">" + esc(config.state_path) + "</td></tr>" +
+    "<tr><th>Knowledge folder</th><td class=\"mono\">" + esc(config.knowledge_dir) + "</td></tr>" +
+    "</tbody></table>" +
+    (config.default_password ? '<p class="muted" style="margin-bottom:0">ADMIN_PASSWORD is not set, so the development password "admin" is active. Set it before exposing this panel.</p>' : "");
+}
+
+function fillSettings() {
+  const data = state.overview;
+  if (!data) return;
+  $("sReview").value = data.settings.review_confidence;
+  $("sHigh").value = data.settings.high_risk;
+  $("sMed").value = data.settings.medium_risk;
+}
+
+$("settingsForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  try {
+    const result = await api("/api/settings", { method: "POST", body: {
+      review_confidence: Number($("sReview").value),
+      high_risk: Number($("sHigh").value),
+      medium_risk: Number($("sMed").value),
+    }});
+    if (state.overview) state.overview.settings = result.settings;
+    fillSettings();
+    toast("Thresholds saved. Run the pipeline to apply them.", "ok");
+  } catch (error) {
+    toast(error.message, "err");
+  }
+});
+
+$("btnAnalyze").addEventListener("click", async () => {
+  const button = $("btnAnalyze");
+  let useLlm = false;
+  if (state.overview && state.overview.config.llm) {
+    useLlm = window.confirm("An LLM is configured. Use it for remediation guidance?\nOK = yes, Cancel = offline guidance.");
+  }
+  button.disabled = true;
+  button.textContent = "Running...";
+  try {
+    const result = await api("/api/analyze", { method: "POST", body: { llm: useLlm } });
+    toast("Run #" + result.run.id + ": " + result.run.tickets + " tickets, " + result.run.review_queue + " need review.", "ok");
+    await boot();
+  } catch (error) {
+    toast(error.message, "err");
+  } finally {
+    button.disabled = false;
+    button.textContent = "Run pipeline";
+  }
+});
+function fillSelect(select, options, placeholder, label) {
+  const current = select.value;
+  select.innerHTML = '<option value="">' + esc(placeholder) + "</option>" +
+    options.map((value) => '<option value="' + esc(value) + '">' + esc(label ? label(value) : value) + "</option>").join("");
+  if (options.includes(current)) select.value = current;
+}
+
+function fillFilters() {
+  const enums = state.overview && state.overview.enums;
+  if (!enums) return;
+  fillSelect($("fStatus"), enums.statuses, "Any status");
+  fillSelect($("fGroup"), enums.groups, "Any group");
+  fillSelect($("fPriority"), enums.priorities, "Any priority", (value) => "P" + value);
+}
+
+["fStatus", "fGroup", "fPriority", "fReview"].forEach((id) => $(id).addEventListener("change", () => loadTickets()));
+let queryTimer = null;
+$("fQuery").addEventListener("input", () => {
+  clearTimeout(queryTimer);
+  queryTimer = setTimeout(loadTickets, 200);
+});
+
+async function loadTickets() {
+  const params = new URLSearchParams();
+  if ($("fStatus").value) params.set("status", $("fStatus").value);
+  if ($("fGroup").value) params.set("group", $("fGroup").value);
+  if ($("fPriority").value) params.set("priority", $("fPriority").value);
+  if ($("fReview").checked) params.set("review", "1");
+  if ($("fQuery").value.trim()) params.set("q", $("fQuery").value.trim());
+  try {
+    const result = await api("/api/tickets" + (params.toString() ? "?" + params.toString() : ""));
+    state.tickets = result.tickets;
+    renderTickets();
+  } catch (error) {
+    toast(error.message, "err");
+  }
+}
+
+function renderTickets() {
+  if (!state.tickets.length) {
+    $("ticketTable").innerHTML = '<p class="muted">No tickets match. Run the pipeline or change the filters.</p>';
+    return;
+  }
+  const rows = state.tickets.map((ticket) => {
+    const approved = ticket.status === "approved";
+    return '<tr class="clickable" data-id="' + esc(ticket.correlation_id) + '">' +
+      '<td><input type="checkbox" class="pick" value="' + esc(ticket.correlation_id) + '"' + (approved ? "" : " disabled") +
+        ' title="' + (approved ? "Approved: tick to send to ServiceNow" : "Approve the ticket before sending") + '" style="width:auto"></td>' +
+      '<td><span class="pill p' + esc(ticket.urgency) + '">P' + esc(ticket.urgency) + "</span></td>" +
+      '<td class="mono">' + esc(ticket.correlation_id) + "</td>" +
+      '<td><span class="pill ' + esc(ticket.status) + '">' + esc(ticket.status.replace("_", " ")) + "</span>" +
+        (ticket.review_required ? ' <span class="pill review">review</span>' : "") + "</td>" +
+      "<td>" + esc(ticket.short_description) + "</td>" +
+      "<td>" + esc(ticket.assignment_group) + "</td>" +
+      "<td>" + esc(ticket.assignee || "-") + "</td>" +
+      '<td class="mono">' + esc(ticket.risk_score) + "</td>" +
+      "</tr>";
+  }).join("");
+  $("ticketTable").innerHTML =
+    "<table><thead><tr><th></th><th>Pri</th><th>ID</th><th>Status</th><th>Summary</th><th>Group</th><th>Assignee</th><th>Risk</th></tr></thead><tbody>" +
+    rows + "</tbody></table>";
+}
+
+$("ticketTable").addEventListener("click", (event) => {
+  if (event.target && event.target.type === "checkbox") return;
+  const row = event.target.closest("tr[data-id]");
+  if (row) openTicket(row.dataset.id);
+});
+
+$("btnSend").addEventListener("click", async () => {
+  const ids = Array.from(document.querySelectorAll("#ticketTable .pick:checked")).map((box) => box.value);
+  if (!ids.length) {
+    toast("Tick one or more approved tickets first.", "warn");
+    return;
+  }
+  try {
+    const result = await api("/api/tickets/send", { method: "POST", body: { ids } });
+    result.results.forEach((item) => {
+      if (item.outcome === "sent") toast("Sent " + item.id + " as " + item.number, "ok");
+      else toast(item.id + ": " + item.detail, item.outcome === "error" ? "err" : "warn");
+    });
+    await loadTickets();
+    if (state.openTicket) openTicket(state.openTicket);
+  } catch (error) {
+    toast(error.message, "err");
+  }
+});
+
+$("btnExportCsv").addEventListener("click", () => {
+  const link = document.createElement("a");
+  link.href = "/api/tickets/export?format=csv";
+  link.download = "vulnremediation-tickets.csv";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+});
+let drawerTicket = null;
+
+async function openTicket(id) {
+  try {
+    const result = await api("/api/tickets/" + encodeURIComponent(id));
+    drawerTicket = result.ticket;
+  } catch (error) {
+    toast(error.message, "err");
+    return;
+  }
+  state.openTicket = id;
+  renderDrawer();
+  $("drawer").classList.add("open");
+}
+
+function renderDrawer() {
+  const ticket = drawerTicket;
+  if (!ticket) return;
+  const enums = state.overview ? state.overview.enums : { groups: [], priorities: [], flow: {} };
+  const nextStatuses = (enums.flow[ticket.status] || []).filter((status) => status !== "sent");
+  const options = (values, selected, label) => values.map((value) =>
+    '<option value="' + esc(value) + '"' + (value === selected ? " selected" : "") + ">" +
+      esc(label ? label(value) : value) + "</option>").join("");
+  const notes = (ticket.notes || []).slice().reverse().map((note) =>
+    "<li><strong>" + esc(note.actor) + '</strong> <span class="muted mono">' + esc(note.at) + "</span><br>" + esc(note.text) + "</li>").join("");
+  const history = (ticket.history || []).slice().reverse().map((entry) =>
+    '<li><span class="muted mono">' + esc(entry.at) + "</span> <strong>" + esc(entry.action) + "</strong> " + esc(entry.actor) +
+      (entry.detail ? ' <span class="muted">' + esc(entry.detail) + "</span>" : "") + "</li>").join("");
+  const sources = (ticket.sources || []).map((source) => '<span class="pill">' + esc(source) + "</span>").join(" ") ||
+    '<span class="muted">none matched</span>';
+  $("drawer").innerHTML =
+    '<button class="small" id="drawerClose" style="position:absolute;top:14px;right:14px">Close</button>' +
+    "<h2>" + esc(ticket.short_description) + "</h2>" +
+    '<p class="muted mono">' + esc(ticket.correlation_id) + " &middot; " + esc(ticket.asset) + " &middot; CVSS " + esc(ticket.cvss) + "</p>" +
+    '<div class="row" style="margin-bottom:12px">' +
+      '<span class="pill p' + esc(ticket.urgency) + '">P' + esc(ticket.urgency) + "</span>" +
+      '<span class="pill ' + esc(ticket.status) + '">' + esc(ticket.status.replace("_", " ")) + "</span>" +
+      (ticket.review_required ? '<span class="pill review">needs review</span>' : "") +
+      (ticket.snow_number ? '<span class="pill sent">' + esc(ticket.snow_number) + "</span>" : "") +
+      (ticket.manual_assignment ? '<span class="pill">manual routing</span>' : "") +
+    "</div>" +
+    '<div class="panel">' +
+      "<p><strong>Category:</strong> " + esc(ticket.category) + " &middot; <strong>Risk:</strong> " + esc(ticket.risk_score) +
+        "/100 &middot; <strong>Confidence:</strong> " + Math.round((ticket.confidence || 0) * 100) + "%</p>" +
+      "<p><strong>Matched notes:</strong> " + sources + "</p>" +
+      '<pre class="mono" style="white-space:pre-wrap;background:var(--panel2);padding:10px;border-radius:6px;max-height:220px;overflow:auto">' +
+        esc(ticket.description) + "</pre>" +
+    "</div>" +
+    '<div class="panel">' +
+      "<h3>Review</h3>" +
+      '<div class="form-row"><label for="dStatus">Status change</label><select id="dStatus"><option value="">Keep ' +
+        esc(ticket.status.replace("_", " ")) + "</option>" + options(nextStatuses, "") + "</select></div>" +
+      '<div class="form-row"><label for="dGroup">Assignment group</label><select id="dGroup">' +
+        options(enums.groups, ticket.assignment_group) + "</select></div>" +
+      '<div class="form-row"><label for="dPriority">Priority</label><select id="dPriority">' +
+        options(enums.priorities, ticket.urgency, (value) => "P" + value) + "</select></div>" +
+      '<div class="form-row"><label for="dAssignee">Assignee</label><input id="dAssignee" value="' + esc(ticket.assignee || "") +
+        '" placeholder="name or email"></div>' +
+      '<div class="form-row"><label for="dNote">Add a note</label><textarea id="dNote" rows="3" placeholder="Why did you route or approve it this way?"></textarea></div>' +
+      '<div class="row"><button class="primary" id="dSave">Save changes</button>' +
+        (ticket.status === "approved" ? '<button class="primary" id="dSend">Send to ServiceNow</button>' : "") +
+      "</div>" +
+      '<p class="muted" style="font-size:12px;margin-bottom:0">A ticket must be approved before it can be sent, and sending only happens through this button.</p>' +
+    "</div>" +
+    '<div class="panel"><h3>Notes</h3>' +
+      (notes ? '<ul class="notes">' + notes + "</ul>" : '<p class="muted">No reviewer notes yet.</p>') + "</div>" +
+    '<div class="panel"><h3>History</h3><ul class="timeline">' + history + "</ul></div>";
+  $("drawerClose").addEventListener("click", closeDrawer);
+  $("dSave").addEventListener("click", saveDrawer);
+  if ($("dSend")) $("dSend").addEventListener("click", sendDrawer);
+}
+function closeDrawer() {
+  $("drawer").classList.remove("open");
+  state.openTicket = null;
+  drawerTicket = null;
+}
+
+async function saveDrawer() {
+  const ticket = drawerTicket;
+  if (!ticket) return;
+  const changes = {};
+  if ($("dStatus").value) changes.status = $("dStatus").value;
+  if ($("dGroup").value !== ticket.assignment_group) changes.assignment_group = $("dGroup").value;
+  if ($("dPriority").value !== ticket.urgency) changes.priority = $("dPriority").value;
+  const assignee = $("dAssignee").value.trim();
+  if (assignee !== (ticket.assignee || "")) changes.assignee = assignee;
+  const note = $("dNote").value.trim();
+  if (note) changes.note = note;
+  if (!Object.keys(changes).length) {
+    toast("Nothing changed.", "warn");
+    return;
+  }
+  try {
+    const result = await api("/api/tickets/" + encodeURIComponent(ticket.correlation_id), { method: "POST", body: changes });
+    drawerTicket = result.ticket;
+    renderDrawer();
+    toast("Ticket updated.", "ok");
+    await loadTickets();
+    await loadOverview();
+  } catch (error) {
+    toast(error.message, "err");
+  }
+}
+
+async function sendDrawer() {
+  const ticket = drawerTicket;
+  if (!ticket) return;
+  try {
+    const result = await api("/api/tickets/send", { method: "POST", body: { ids: [ticket.correlation_id] } });
+    result.results.forEach((item) => {
+      if (item.outcome === "sent") toast("Sent as " + item.number, "ok");
+      else toast(item.detail, item.outcome === "error" ? "err" : "warn");
+    });
+    await openTicket(ticket.correlation_id);
+    await loadTickets();
+    await loadOverview();
+  } catch (error) {
+    toast(error.message, "err");
+  }
+}
+
+function openModal(html) {
+  $("modal").innerHTML = '<div class="box">' + html + "</div>";
+  $("modal").classList.remove("hidden");
+}
+
+function closeModal() {
+  $("modal").classList.add("hidden");
+  $("modal").innerHTML = "";
+}
+
+$("modal").addEventListener("click", (event) => {
+  if (event.target === $("modal")) closeModal();
+});
+// --- findings -----------------------------------------------------------
+async function loadFindings() {
+  try {
+    const result = await api("/api/findings");
+    state.findings = result.findings;
+  } catch (error) {
+    toast(error.message, "err");
+    return;
+  }
+  renderFindings();
+}
+
+function renderFindings() {
+  $("findingCount").textContent = state.findings.length + " finding(s) in the state file";
+  if (!state.findings.length) {
+    $("findingTable").innerHTML = '<p class="muted">No findings stored. Add one or reset to the sample file.</p>';
+    return;
+  }
+  const rows = state.findings.map((finding) =>
+    '<tr data-id="' + esc(finding.id) + '">' +
+      '<td class="mono">' + esc(finding.id) + "</td>" +
+      "<td>" + esc(finding.title) + "</td>" +
+      "<td>" + esc(finding.asset) + "</td>" +
+      '<td class="mono">' + esc(finding.cvss) + "</td>" +
+      "<td>" + (finding.internet_facing ? "yes" : "no") + "</td>" +
+      "<td>" + (finding.exploit_available ? "yes" : "no") + "</td>" +
+      '<td class="mono">' + esc(finding.asset_criticality) + "</td>" +
+      '<td><button class="small" data-edit="' + esc(finding.id) + '">Edit</button> ' +
+        '<button class="small danger" data-delete="' + esc(finding.id) + '">Delete</button></td>' +
+    "</tr>").join("");
+  $("findingTable").innerHTML =
+    "<table><thead><tr><th>ID</th><th>Title</th><th>Asset</th><th>CVSS</th><th>Internet</th><th>Exploit</th><th>Crit</th><th></th></tr></thead><tbody>" +
+    rows + "</tbody></table>";
+}
+
+function findingForm(finding) {
+  const value = finding || { id: "", title: "", description: "", cvss: 7.5, internet_facing: false,
+    exploit_available: false, asset_criticality: 3, asset: "" };
+  return "<h2>" + (finding ? "Edit finding" : "Add finding") + "</h2>" +
+    '<div class="form-row"><label for="wId">ID</label><input id="wId" value="' + esc(value.id) + '" placeholder="SCAN-007"></div>' +
+    '<div class="form-row"><label for="wTitle">Title</label><input id="wTitle" value="' + esc(value.title) + '"></div>' +
+    '<div class="form-row"><label for="wDesc">Description</label><textarea id="wDesc" rows="4">' + esc(value.description) + "</textarea></div>" +
+    '<div class="form-row"><label for="wAsset">Asset</label><input id="wAsset" value="' + esc(value.asset) + '"></div>' +
+    '<div class="row">' +
+      '<div class="form-row" style="flex:1"><label for="wCvss">CVSS (0-10)</label><input id="wCvss" type="number" step="0.1" min="0" max="10" value="' + esc(value.cvss) + '"></div>' +
+      '<div class="form-row" style="flex:1"><label for="wCrit">Asset criticality (1-5)</label><input id="wCrit" type="number" step="1" min="1" max="5" value="' + esc(value.asset_criticality) + '"></div>' +
+    "</div>" +
+    '<div class="row" style="margin-bottom:12px">' +
+      '<label class="row" style="gap:6px;width:auto"><input type="checkbox" id="wInternet" style="width:auto"' + (value.internet_facing ? " checked" : "") + "> internet facing</label>" +
+      '<label class="row" style="gap:6px;width:auto"><input type="checkbox" id="wExploit" style="width:auto"' + (value.exploit_available ? " checked" : "") + "> exploit available</label>" +
+    "</div>" +
+    '<div class="row"><button class="primary" id="wSave">Save finding</button><button id="wCancel">Cancel</button></div>';
+}
+
+function openFindingForm(finding) {
+  openModal(findingForm(finding));
+  $("wCancel").addEventListener("click", closeModal);
+  $("wSave").addEventListener("click", async () => {
+    try {
+      const result = await api("/api/findings", { method: "POST", body: {
+        id: $("wId").value.trim(),
+        title: $("wTitle").value.trim(),
+        description: $("wDesc").value.trim(),
+        asset: $("wAsset").value.trim(),
+        cvss: Number($("wCvss").value),
+        asset_criticality: Number($("wCrit").value),
+        internet_facing: $("wInternet").checked,
+        exploit_available: $("wExploit").checked,
+      }});
+      state.findings = result.findings;
+      renderFindings();
+      closeModal();
+      toast("Finding " + result.finding.id + " saved.", "ok");
+    } catch (error) {
+      toast(error.message, "err");
+    }
+  });
+}
+
+$("btnAddFinding").addEventListener("click", () => openFindingForm(null));
+
+$("findingTable").addEventListener("click", async (event) => {
+  const editId = event.target.dataset.edit;
+  const deleteId = event.target.dataset.delete;
+  if (editId) {
+    openFindingForm(state.findings.find((finding) => finding.id === editId));
+  } else if (deleteId) {
+    if (!window.confirm("Delete finding " + deleteId + "?")) return;
+    try {
+      const result = await api("/api/findings/" + encodeURIComponent(deleteId), { method: "DELETE" });
+      state.findings = result.findings;
+      renderFindings();
+      toast("Deleted " + deleteId, "ok");
+    } catch (error) {
+      toast(error.message, "err");
+    }
+  }
+});
+$("btnImport").addEventListener("click", () => {
+  openModal("<h2>Import findings</h2>" +
+    '<p class="muted">Paste a JSON array or CSV with the columns id, title, description, cvss, internet_facing, ' +
+      "exploit_available, asset_criticality, asset. This replaces the stored findings.</p>" +
+    '<textarea id="iText" rows="12" placeholder="[{&quot;id&quot;:&quot;SCAN-001&quot;, &quot;title&quot;:&quot;...&quot;}]"></textarea>' +
+    '<div class="row" style="margin-top:10px"><button class="primary" id="iSave">Replace findings</button>' +
+      '<button id="iCancel">Cancel</button></div>');
+  $("iCancel").addEventListener("click", closeModal);
+  $("iSave").addEventListener("click", async () => {
+    try {
+      const result = await api("/api/findings/import", { method: "POST", body: { text: $("iText").value } });
+      state.findings = result.findings;
+      renderFindings();
+      closeModal();
+      toast("Imported " + result.count + " finding(s).", "ok");
+      await loadOverview();
+    } catch (error) {
+      toast(error.message, "err");
+    }
+  });
+});
+
+$("btnResetFindings").addEventListener("click", async () => {
+  if (!window.confirm("Replace the stored findings with the sample file data/findings.json?")) return;
+  try {
+    const result = await api("/api/findings/reset", { method: "POST", body: {} });
+    state.findings = result.findings;
+    renderFindings();
+    toast("Reset to " + result.count + " sample finding(s).", "ok");
+    await loadOverview();
+  } catch (error) {
+    toast(error.message, "err");
+  }
+});
+
+// --- knowledge base -----------------------------------------------------
+async function loadNotes() {
+  try {
+    const result = await api("/api/knowledge");
+    state.notes = result.notes;
+  } catch (error) {
+    toast(error.message, "err");
+    return;
+  }
+  renderNotes();
+}
+
+function renderNotes() {
+  $("kbCount").textContent = state.notes.length + " note(s) in the knowledge folder";
+  if (!state.notes.length) {
+    $("noteList").innerHTML = '<p class="muted">No notes yet. Write one on the right.</p>';
+    return;
+  }
+  const active = state.openNote;
+  $("noteList").innerHTML = state.notes.map((note) =>
+    '<button class="note' + (note.name === active ? " active" : "") + '" data-note="' + esc(note.name) + '">' +
+      "<strong>" + esc(note.name) + "</strong>" +
+      '<span class="muted mono">' + esc(note.size) + " bytes &middot; " + esc(note.updated_at) + "</span>" +
+    "</button>").join("");
+}
+
+async function openNote(name) {
+  try {
+    const result = await api("/api/knowledge/" + encodeURIComponent(name));
+    state.openNote = name;
+    $("noteName").value = result.name;
+    $("noteContent").value = result.content;
+    $("btnDeleteNote").disabled = false;
+    renderNotes();
+  } catch (error) {
+    toast(error.message, "err");
+  }
+}
+
+$("noteList").addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-note]");
+  if (button) openNote(button.dataset.note);
+});
+
+$("btnNewNote").addEventListener("click", () => {
+  state.openNote = null;
+  $("noteName").value = "";
+  $("noteContent").value = "";
+  $("btnDeleteNote").disabled = true;
+  renderNotes();
+  $("noteName").focus();
+});
+
+$("btnSaveNote").addEventListener("click", async () => {
+  try {
+    const result = await api("/api/knowledge", { method: "POST", body: {
+      name: $("noteName").value.trim(), content: $("noteContent").value,
+    }});
+    state.notes = result.notes;
+    state.openNote = result.note.name;
+    $("noteName").value = result.note.name;
+    renderNotes();
+    toast("Saved " + result.note.name + " (" + result.note.size + " bytes).", "ok");
+    await loadOverview();
+  } catch (error) {
+    toast(error.message, "err");
+  }
+});
+
+$("btnDeleteNote").addEventListener("click", async () => {
+  const name = $("noteName").value.trim();
+  if (!name) return;
+  if (!window.confirm("Delete knowledge note " + name + "?")) return;
+  try {
+    const result = await api("/api/knowledge/" + encodeURIComponent(name), { method: "DELETE" });
+    state.notes = result.notes;
+    state.openNote = null;
+    $("noteName").value = "";
+    $("noteContent").value = "";
+    $("btnDeleteNote").disabled = true;
+    renderNotes();
+    toast("Deleted " + result.deleted + ".", "ok");
+    await loadOverview();
+  } catch (error) {
+    toast(error.message, "err");
+  }
+});
+
+$("btnSearch").addEventListener("click", async () => {
+  const query = $("searchQuery").value.trim();
+  if (!query) {
+    toast("Type a question to search the knowledge base.", "warn");
+    return;
+  }
+  try {
+    const result = await api("/api/knowledge/search", { method: "POST", body: { query, limit: 3 } });
+    if (!result.results.length) {
+      $("searchResults").innerHTML = '<p class="muted">No note matched that question. Try different words.</p>';
+      return;
+    }
+    $("searchResults").innerHTML = result.results.map((item) =>
+      '<div class="panel" style="margin-bottom:10px"><div class="row"><strong>' + esc(item.source) +
+        '</strong><span class="pill">score ' + esc(item.score) + "</span></div>" +
+        '<p class="muted" style="margin-bottom:0;white-space:pre-wrap">' + esc(item.excerpt) + "</p></div>").join("");
+  } catch (error) {
+    toast(error.message, "err");
+  }
+});
+
+$("searchQuery").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") $("btnSearch").click();
+});
+
+// --- audit --------------------------------------------------------------
+async function loadAudit() {
+  try {
+    const result = await api("/api/audit?limit=" + encodeURIComponent($("auditLimit").value));
+    $("auditTable").innerHTML = auditRows(result.audit);
+  } catch (error) {
+    toast(error.message, "err");
+  }
+}
+
+$("btnAuditRefresh").addEventListener("click", loadAudit);
+$("auditLimit").addEventListener("change", loadAudit);
+
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  if (!$("modal").classList.contains("hidden")) closeModal();
+  else if ($("drawer").classList.contains("open")) closeDrawer();
+});
+
+init();
+</script>
+</body>
+</html>

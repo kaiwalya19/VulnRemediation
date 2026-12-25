@@ -9,18 +9,32 @@ from .rag import TfidfRetriever, default_llm, guidance
 from .tickets import ServiceNowClient, build_ticket
 
 ROOT = Path(__file__).resolve().parent.parent
+_models_cache = None
 
 
-def run(findings_path, knowledge=ROOT / "data" / "knowledge", llm=None):
-    classifier, scorer = Classifier(), RiskScorer()
+def _models():
+    """Train once per process: the synthetic training data is deterministic, so caching is safe."""
+    global _models_cache
+    if _models_cache is None:
+        _models_cache = (Classifier(), RiskScorer())
+    return _models_cache
+
+
+def analyze(findings, knowledge=ROOT / "data" / "knowledge", llm=None, thresholds=None):
+    """Turn Finding objects into tickets. Shared by the CLI and the admin panel."""
+    classifier, scorer = _models()
     retriever = TfidfRetriever.from_folder(knowledge)
     tickets = []
-    for finding in load_findings(findings_path):
+    for finding in findings:
         text = f"{finding.title}. {finding.description}"
         category, confidence = classifier.predict(text)
         advice, sources = guidance(text, retriever, llm)
-        tickets.append(build_ticket(finding, category, confidence, scorer.score(finding), advice, sources))
+        tickets.append(build_ticket(finding, category, confidence, scorer.score(finding), advice, sources, thresholds))
     return sorted(tickets, key=lambda t: t["urgency"])
+
+
+def run(findings_path, knowledge=ROOT / "data" / "knowledge", llm=None, thresholds=None):
+    return analyze(load_findings(findings_path), knowledge, llm, thresholds)
 
 
 def main():

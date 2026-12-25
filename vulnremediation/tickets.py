@@ -3,11 +3,16 @@ import json
 import urllib.request
 
 TEAMS = {"patching": "Infrastructure", "configuration": "Platform Operations", "application": "Application Security"}
+DEFAULT_THRESHOLDS = {"review_confidence": 0.6, "high_risk": 70, "medium_risk": 40}
+# Fields this demo writes to the ServiceNow incident table. The admin panel stores more
+# metadata on each ticket, so the client filters it out before calling the Table API.
+INCIDENT_FIELDS = ("correlation_id", "short_description", "description", "assignment_group", "urgency", "impact")
 
 
-def build_ticket(finding, category, confidence, risk, text, sources):
-    needs_review = confidence < 0.6 or not sources
-    priority = "1" if risk >= 70 else "2" if risk >= 40 else "3"
+def build_ticket(finding, category, confidence, risk, text, sources, thresholds=None):
+    limits = {**DEFAULT_THRESHOLDS, **(thresholds or {})}
+    needs_review = confidence < limits["review_confidence"] or not sources
+    priority = "1" if risk >= limits["high_risk"] else "2" if risk >= limits["medium_risk"] else "3"
     return {
         "correlation_id": finding.id,
         "short_description": f"[{finding.id}] {finding.title} on {finding.asset}",
@@ -16,6 +21,17 @@ def build_ticket(finding, category, confidence, risk, text, sources):
         "assignment_group": "Security Triage" if needs_review else TEAMS[category],
         "urgency": priority,
         "impact": priority,
+        # Structured fields let the admin panel sort, filter and review without parsing the description.
+        "category": category,
+        "confidence": round(float(confidence), 4),
+        "risk_score": int(risk),
+        "review_required": needs_review,
+        "sources": list(sources),
+        "asset": finding.asset,
+        "cvss": float(finding.cvss),
+        "internet_facing": finding.internet_facing,
+        "exploit_available": finding.exploit_available,
+        "asset_criticality": finding.asset_criticality,
     }
 
 
@@ -30,8 +46,9 @@ class ServiceNowClient:
         self.opener = opener
 
     def create(self, ticket):
+        payload = {name: ticket[name] for name in INCIDENT_FIELDS if name in ticket}
         request = urllib.request.Request(
-            self.url, data=json.dumps(ticket).encode(), method="POST",
+            self.url, data=json.dumps(payload).encode(), method="POST",
             headers={"Authorization": self.auth, "Content-Type": "application/json", "Accept": "application/json"})
         with self.opener(request, timeout=30) as response:
             return json.load(response)["result"]

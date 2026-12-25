@@ -38,6 +38,12 @@ class TfidfRetriever(BaseRetriever):
         best = scores.argmax()
         return [self.documents[best]] if scores[best] >= self.min_score else []
 
+    def rank(self, query, limit=3):
+        """Return [(score, document)] ordered by similarity. Used by the admin panel's note search."""
+        scores = cosine_similarity(self.vectorizer.transform([query]), self.matrix)[0]
+        order = scores.argsort()[::-1][:limit]
+        return [(float(scores[index]), self.documents[index]) for index in order]
+
 
 def default_llm():
     """Use Claude only if both a key and a model name are configured."""

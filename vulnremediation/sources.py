@@ -6,8 +6,9 @@ Every adapter returns the same two lists:
 - assets: rows with the asset details the remediation agent needs (name, os, ip, owner,
   environment, criticality, internet_facing, details)
 
-The API clients are tested with fake connections, like the ServiceNow client; neither has
-been run against a live tenant.
+``demo.py`` produces the same two lists from a local generator (1,000 of each) for demos and
+load tests. The API clients are tested with fake connections, like the ServiceNow client;
+neither has been run against a live tenant.
 """
 from __future__ import annotations
 
@@ -22,7 +23,7 @@ import xml.etree.ElementTree as ET
 
 from .ingest import Finding, finding_row
 
-SOURCE_NAMES = ("qualys", "microsoft", "file")
+SOURCE_NAMES = ("qualys", "microsoft", "file", "demo")
 MAX_ROWS = 500
 # Qualys reports severity 1-5 and not a CVSS base score; this is the usual rough mapping.
 QUALYS_SEVERITY_CVSS = {1: 2.5, 2: 5.0, 3: 7.0, 4: 8.5, 5: 9.8}

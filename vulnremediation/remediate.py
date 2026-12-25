@@ -1,11 +1,13 @@
-"""Remediation agent: a DeepSeek tool-calling loop that fixes one finding on one asset.
+"""Remediation agent: a tool-calling loop that fixes one finding on one asset.
 
 The agent never touches a host directly. It can only call the tools the runner exposes
 (inspect, prerequisites, apply, verify, finish). ``SimulatedRunner`` is the default and
 records what a real runner would have done, so the demo runs without production access.
 
-Set DEEPSEEK_API_KEY to use the real model. Without it ``run_agent`` falls back to a
-deterministic scripted run (engine "simulated") that calls the same tools in order.
+The model can be DeepSeek (set DEEPSEEK_API_KEY), a local OpenAI-compatible server such as
+Ollama, LM Studio, llama.cpp or vLLM (LOCAL_LLM_URL, LOCAL_LLM_MODEL), or none at all. With
+no model configured ``run_agent`` falls back to a deterministic scripted run (engine
+"simulated") that calls the same tools in order.
 """
 from __future__ import annotations
 
@@ -18,6 +20,12 @@ from datetime import datetime, timezone
 
 DEEPSEEK_MODEL = "deepseek-chat"
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+# Ollama's OpenAI-compatible endpoint. LM Studio uses :1234/v1, llama.cpp :8080/v1, vLLM :8000/v1.
+LOCAL_LLM_URL = "http://127.0.0.1:11434/v1"
+LOCAL_LLM_MODEL = "llama3.1"
+LOCAL_LLM_PROBE_TTL = 20.0
+LOCAL_LLM_TIMEOUT = 2.0
+LOCAL_MODEL_HINTS = ("qwen", "llama3", "llama-3", "mistral", "hermes", "deepseek", "phi4", "granite", "command-r")
 MAX_STEPS = 8
 MAX_STEPS_LIMIT = 12
 REMEDIATION_ACTIONS = {"patching": "patch", "configuration": "configure", "application": "upgrade"}
@@ -26,13 +34,14 @@ REMEDIATION_COMMANDS = {
     "configuration": "apply the hardened configuration and reload the service",
     "application": "deploy the fixed build and re-test the affected endpoint",
 }
+_probe_cache = {"key": None, "at": 0.0, "value": None}
 
 
 def deepseek_configured():
     return bool(os.getenv("DEEPSEEK_API_KEY"))
 
 
-def default_agent_client():
+def deepseek_agent_client():
     """Return a DeepSeek client when DEEPSEEK_API_KEY is set, otherwise None."""
     key = os.getenv("DEEPSEEK_API_KEY")
     if not key:
@@ -41,16 +50,95 @@ def default_agent_client():
                           base_url=os.getenv("DEEPSEEK_BASE_URL") or DEEPSEEK_BASE_URL)
 
 
-class DeepSeekError(RuntimeError):
-    """The DeepSeek API could not be reached or replied with something unusable."""
+def local_llm_settings():
+    """The local endpoint from the environment: (base_url, model). An empty model means auto-pick."""
+    base_url = (os.getenv("LOCAL_LLM_URL") or LOCAL_LLM_URL).strip().rstrip("/")
+    return base_url, (os.getenv("LOCAL_LLM_MODEL") or "").strip()
 
 
-class DeepSeekClient:
-    """Minimal client for DeepSeek's OpenAI-compatible chat completions endpoint."""
+def local_llm_models(base_url, opener=urllib.request.urlopen, timeout=LOCAL_LLM_TIMEOUT):
+    """List the model names an OpenAI-compatible local server offers (Ollama: GET /v1/models)."""
+    request = urllib.request.Request(base_url.rstrip("/") + "/models", headers={"Accept": "application/json"})
+    with opener(request, timeout=timeout) as response:
+        body = json.load(response)
+    data = body.get("data") if isinstance(body, dict) else None
+    if not isinstance(data, list):
+        raise ValueError("the server did not return a model list")
+    return [str(item["id"]).strip() for item in data if isinstance(item, dict) and item.get("id")][:50]
 
-    def __init__(self, api_key, model=DEEPSEEK_MODEL, base_url=DEEPSEEK_BASE_URL,
-                 opener=urllib.request.urlopen):
-        if not isinstance(base_url, str) or not base_url.startswith("https://"):
+
+def pick_local_model(models, preferred=""):
+    """Choose the model: an explicit choice, else a name that usually supports tools, else the first."""
+    names = [str(name).strip() for name in models if str(name).strip()]
+    if preferred:
+        return preferred
+    for hint in LOCAL_MODEL_HINTS:
+        for name in names:
+            if hint in name.lower():
+                return name
+    return names[0] if names else ""
+
+
+def local_llm_status(opener=urllib.request.urlopen, timeout=LOCAL_LLM_TIMEOUT, cache=True):
+    """Probe the local server. Returns {'configured','url','model','reachable','models'}.
+
+    ``configured`` is true only when the server answered and a model can be called.
+    """
+    base_url, preferred = local_llm_settings()
+    key = f"{base_url}|{preferred}"
+    if cache and _probe_cache["value"] is not None and _probe_cache["key"] == key \
+            and time.monotonic() - _probe_cache["at"] < LOCAL_LLM_PROBE_TTL:
+        return dict(_probe_cache["value"])
+    models, reachable = [], False
+    try:
+        models = local_llm_models(base_url, opener=opener, timeout=timeout)
+        reachable = True
+    except (OSError, ValueError):
+        pass
+    model = pick_local_model(models, preferred) if reachable else preferred
+    result = {"configured": bool(reachable and model), "url": base_url, "model": model,
+              "reachable": reachable, "models": models[:10]}
+    _probe_cache.update({"key": key, "at": time.monotonic(), "value": dict(result)})
+    return result
+
+
+def local_llm_configured():
+    """True when a local LLM server answers and a model can be called."""
+    return bool(local_llm_status()["configured"])
+
+
+def local_agent_client():
+    """Return a client for the local LLM when one is reachable, otherwise None."""
+    status = local_llm_status()
+    if not status["configured"]:
+        return None
+    return LocalLLMClient(status["url"], status["model"], api_key=os.getenv("LOCAL_LLM_API_KEY") or None)
+
+
+def default_agent_client():
+    """The engine 'auto' choice: a reachable local LLM first, then DeepSeek, otherwise None."""
+    return local_agent_client() or deepseek_agent_client()
+
+
+class ChatClientError(RuntimeError):
+    """The chat API could not be reached or replied with something unusable."""
+
+
+DeepSeekError = ChatClientError  # the name the agent loop has always used for chat failures
+
+
+class _OpenAIChatClient:
+    """OpenAI-compatible /chat/completions client shared by DeepSeek and a local LLM server."""
+
+    engine = "deepseek"
+    label = "DeepSeek"
+    timeout = 90
+    secure = True  # refuse plain http unless a subclass calls for it (a local server does)
+
+    def __init__(self, model, base_url, api_key=None, opener=urllib.request.urlopen):
+        if not isinstance(base_url, str) or not base_url.startswith(("http://", "https://")):
+            raise ValueError("base_url must be an http(s) URL")
+        if self.secure and not base_url.startswith("https://"):
             raise ValueError("base_url must use https")
         self.url = base_url.rstrip("/") + "/chat/completions"
         self.api_key = api_key
@@ -64,28 +152,59 @@ class DeepSeekClient:
                    "max_tokens": max_tokens, "stream": False}
         if tools:
             payload["tools"] = tools
-        request = urllib.request.Request(
-            self.url, data=json.dumps(payload).encode("utf-8"), method="POST",
-            headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json",
-                     "Accept": "application/json"})
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        request = urllib.request.Request(self.url, data=json.dumps(payload).encode("utf-8"),
+                                         method="POST", headers=headers)
         try:
-            with self.opener(request, timeout=90) as response:
+            with self.opener(request, timeout=self.timeout) as response:
                 body = json.load(response)
         except urllib.error.HTTPError as error:
-            raise DeepSeekError(f"DeepSeek returned HTTP {error.code}") from None
+            raise ChatClientError(f"{self.label} returned HTTP {error.code}") from None
         except (OSError, ValueError) as error:
-            raise DeepSeekError(f"DeepSeek request failed: {type(error).__name__}: {error}") from None
+            raise ChatClientError(f"{self.label} request failed: {type(error).__name__}: {error}") from None
         choices = body.get("choices") if isinstance(body, dict) else None
         if not isinstance(choices, list) or not choices:
-            raise DeepSeekError("DeepSeek replied without any choices")
+            raise ChatClientError(f"{self.label} replied without any choices")
         message = choices[0].get("message") if isinstance(choices[0], dict) else None
         if not isinstance(message, dict):
-            raise DeepSeekError("DeepSeek replied without a message")
+            raise ChatClientError(f"{self.label} replied without a message")
         usage = body.get("usage")
         if isinstance(usage, dict):
             self.usage["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
             self.usage["completion_tokens"] += int(usage.get("completion_tokens") or 0)
         return message
+
+
+class DeepSeekClient(_OpenAIChatClient):
+    """Minimal client for DeepSeek's OpenAI-compatible chat completions endpoint."""
+
+    engine = "deepseek"
+    label = "DeepSeek"
+
+    def __init__(self, api_key, model=DEEPSEEK_MODEL, base_url=DEEPSEEK_BASE_URL,
+                 opener=urllib.request.urlopen):
+        if not api_key:
+            raise ValueError("an API key is required")
+        super().__init__(model=model, base_url=base_url, api_key=api_key, opener=opener)
+
+
+class LocalLLMClient(_OpenAIChatClient):
+    """Client for a local OpenAI-compatible server: Ollama, LM Studio, llama.cpp or vLLM.
+
+    Those servers listen on plain http on localhost or the LAN, so https is not required.
+    Set an api_key only when the server was started with one.
+    """
+
+    engine = "local"
+    label = "local LLM"
+    timeout = 180
+    secure = False
+
+    def __init__(self, base_url=LOCAL_LLM_URL, model=LOCAL_LLM_MODEL, api_key=None,
+                 opener=urllib.request.urlopen):
+        super().__init__(model=model, base_url=base_url, api_key=api_key, opener=opener)
 
 
 TOOLS = [
@@ -191,8 +310,8 @@ def _dispatch(name, arguments, runner):
 def run_agent(client, ticket, asset, runner=None, guidance=None, max_steps=MAX_STEPS):
     """Run the remediation for one ticket.
 
-    ``client`` is a DeepSeekClient (or a compatible stand-in) or None for the scripted run.
-    Returns a record with status completed | failed | max_steps | incomplete | error.
+    ``client`` is a DeepSeekClient, a LocalLLMClient (or a compatible stand-in) or None for the
+    scripted run. Returns a record with status completed | failed | max_steps | incomplete | error.
     """
     started = time.monotonic()
     at = _now()
@@ -202,7 +321,7 @@ def run_agent(client, ticket, asset, runner=None, guidance=None, max_steps=MAX_S
     if client is None:
         record = _scripted(ticket, asset, runner)
     else:
-        record = _deepseek_run(client, ticket, asset, runner, guidance, steps)
+        record = _llm_run(client, ticket, asset, runner, guidance, steps)
     record["started_at"] = at
     record["duration_ms"] = int((time.monotonic() - started) * 1000)
     return record
@@ -230,7 +349,7 @@ def _scripted(ticket, asset, runner):
         record["steps"].append({"step": step, "tool": name, "arguments": arguments, "result": result, "note": ""})
     done = verified and prerequisites_ok
     record["verified"] = verified
-    record["summary"] = (f"Scripted remediation (no DEEPSEEK_API_KEY): P{priority} {category} fix applied to "
+    record["summary"] = (f"Scripted remediation (no LLM configured): P{priority} {category} fix applied to "
                          f"{asset['name']} " + ("and verified." if done else "but verification did not pass."))
     record["steps"].append({"step": len(plan) + 1, "tool": "finish",
                             "arguments": {"summary": record["summary"], "success": done},
@@ -281,8 +400,10 @@ def _parse_call(call):
     return name, arguments, None
 
 
-def _deepseek_run(client, ticket, asset, runner, guidance, max_steps):
-    record = _base("deepseek", getattr(client, "model", None) or DEEPSEEK_MODEL)
+def _llm_run(client, ticket, asset, runner, guidance, max_steps):
+    """The tool-calling loop shared by DeepSeek and a local LLM."""
+    record = _base(getattr(client, "engine", None) or "deepseek",
+                   getattr(client, "model", None) or DEEPSEEK_MODEL)
     messages = [{"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": _brief(ticket, asset, guidance)}]
     verified, finish = None, None

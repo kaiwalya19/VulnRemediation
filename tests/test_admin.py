@@ -75,8 +75,11 @@ def clean_environment(monkeypatch):
     """Keep credential-dependent behaviour predictable no matter what the developer exported."""
     for name in ("ADMIN_PASSWORD", "ANTHROPIC_API_KEY", "LLM_MODEL", "SNOW_URL", "SNOW_USER", "SNOW_PASSWORD",
                  "DEEPSEEK_API_KEY", "DEEPSEEK_MODEL", "DEEPSEEK_BASE_URL", "QUALYS_URL", "QUALYS_USER",
-                 "QUALYS_PASSWORD", "MS_DEFENDER_TOKEN", "MS_DEFENDER_URL"):
+                 "QUALYS_PASSWORD", "MS_DEFENDER_TOKEN", "MS_DEFENDER_URL", "LOCAL_LLM_URL", "LOCAL_LLM_MODEL",
+                 "LOCAL_LLM_API_KEY"):
         monkeypatch.delenv(name, raising=False)
+    # Nothing listens on the discard port, so a local LLM running on the developer's machine is never used.
+    monkeypatch.setenv("LOCAL_LLM_URL", "http://127.0.0.1:9/v1")
 
 
 def build_app(tmp_path, password="test-password", knowledge=True):

@@ -1,5 +1,6 @@
-"""Tests for the workflow pieces: source adapters, fix-by SLA, the DeepSeek remediation
-agent and the admin endpoints that wire sources, remediation and ticket closing together."""
+"""Tests for the workflow pieces: source adapters, fix-by SLA, the remediation agent (DeepSeek
+or a local LLM), the demo data generator and the admin endpoints that wire sources, remediation
+and ticket closing together."""
 import csv
 import http.client
 import io
@@ -10,9 +11,12 @@ import urllib.error
 
 import pytest
 
+from vulnremediation import demo, remediate
 from vulnremediation.admin import AdminApp, analyze, make_server
+from vulnremediation.demo import MAX_DEMO, dummy_dataset
 from vulnremediation.ingest import parse_findings
-from vulnremediation.remediate import DeepSeekClient, DeepSeekError, SimulatedRunner, run_agent
+from vulnremediation.remediate import (DeepSeekClient, DeepSeekError, LocalLLMClient, SimulatedRunner,
+                                       default_agent_client, local_llm_status, pick_local_model, run_agent)
 from vulnremediation.sources import (MicrosoftPatchClient, QualysClient, SourceError, asset_row,
                                      assets_from_findings, rows_from_text)
 from vulnremediation.store import ROOT, AdminStore
@@ -23,7 +27,10 @@ FINDING = {"id": "SCAN-001", "title": "Outdated OpenSSL package", "description":
            "asset": "web-01"}
 ENV_NAMES = ("ADMIN_PASSWORD", "ANTHROPIC_API_KEY", "LLM_MODEL", "SNOW_URL", "SNOW_USER", "SNOW_PASSWORD",
              "DEEPSEEK_API_KEY", "DEEPSEEK_MODEL", "DEEPSEEK_BASE_URL", "QUALYS_URL", "QUALYS_USER",
-             "QUALYS_PASSWORD", "MS_DEFENDER_TOKEN", "MS_DEFENDER_URL")
+             "QUALYS_PASSWORD", "MS_DEFENDER_TOKEN", "MS_DEFENDER_URL", "LOCAL_LLM_URL", "LOCAL_LLM_MODEL",
+             "LOCAL_LLM_API_KEY")
+# Nothing listens on the discard port, so the local LLM probe fails fast and never sees a real server.
+DEAD_LOCAL_URL = "http://127.0.0.1:9/v1"
 
 
 def http_error(code):
@@ -52,6 +59,8 @@ def opener_for(routes):
 def clean_environment(monkeypatch):
     for name in ENV_NAMES:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LOCAL_LLM_URL", DEAD_LOCAL_URL)
+    remediate._probe_cache.update({"key": None, "at": 0.0, "value": None})
 
 
 @pytest.fixture
@@ -369,7 +378,7 @@ def test_agent_without_a_client_runs_the_scripted_simulation():
     assert [step["tool"] for step in record["steps"]] == [
         "inspect_asset", "check_prerequisites", "apply_fix", "verify_fix", "finish"]
     assert runner.actions and runner.actions[0]["action"] == "patch"
-    assert "DEEPSEEK_API_KEY" in record["summary"]
+    assert "no LLM configured" in record["summary"]
 
 
 def test_agent_refuses_when_verification_fails():
@@ -429,6 +438,162 @@ def test_agent_handles_a_prose_reply_without_tool_calls():
     record = run_agent(Prose([]), ticket_row(), asset_record())
     assert record["status"] == "incomplete"
     assert record["summary"] == "I would upgrade OpenSSL."
+
+
+# --- local LLM ------------------------------------------------------------
+LOCAL_MODELS = {"data": [{"id": "nomic-embed-text:latest"}, {"id": "qwen2.5:7b-instruct"}]}
+
+
+def test_local_llm_client_posts_to_the_local_endpoint():
+    reply = {"choices": [{"message": {"role": "assistant", "content": "hi there"}}],
+             "usage": {"prompt_tokens": 12, "completion_tokens": 3}}
+    opener, seen = opener_for({"/chat/completions": reply})
+    client = LocalLLMClient("http://127.0.0.1:11434/v1", "qwen2.5:7b-instruct", opener=opener)
+    message = client.chat([{"role": "user", "content": "hello"}], tools=[{"type": "function"}])
+    assert message["content"] == "hi there"
+    assert seen[0]["url"] == "http://127.0.0.1:11434/v1/chat/completions"
+    assert "authorization" not in seen[0]["headers"]
+    body = json.loads(seen[0]["body"])
+    assert body["model"] == "qwen2.5:7b-instruct"
+    assert body["tools"] == [{"type": "function"}]
+    assert body["stream"] is False
+    assert client.engine == "local" and client.label == "local LLM"
+    assert client.usage == {"prompt_tokens": 12, "completion_tokens": 3}
+    opener, seen = opener_for({"/chat/completions": reply})
+    LocalLLMClient("http://192.168.1.50:8000/v1", "llama3.1", api_key="secret", opener=opener).chat([])
+    assert seen[0]["headers"]["authorization"] == "Bearer secret"
+    with pytest.raises(ValueError):
+        LocalLLMClient("ftp://127.0.0.1:11434/v1", "qwen2.5")
+    with pytest.raises(ValueError):
+        LocalLLMClient("", "qwen2.5")
+
+
+def test_local_llm_client_reports_errors_with_its_own_name():
+    opener, _ = opener_for({"/chat/completions": http_error(500)})
+    with pytest.raises(DeepSeekError) as error:
+        LocalLLMClient("http://127.0.0.1:11434/v1", "qwen2.5", opener=opener).chat([])
+    assert str(error.value) == "local LLM returned HTTP 500"
+    opener, _ = opener_for({"/chat/completions": {"choices": []}})
+    with pytest.raises(DeepSeekError) as error:
+        LocalLLMClient("http://127.0.0.1:11434/v1", "qwen2.5", opener=opener).chat([])
+    assert str(error.value) == "local LLM replied without any choices"
+
+
+def test_local_llm_status_detects_a_reachable_server(monkeypatch):
+    monkeypatch.delenv("LOCAL_LLM_URL")
+    opener, seen = opener_for({"/models": LOCAL_MODELS})
+    status = local_llm_status(opener=opener, cache=False)
+    assert seen[0]["url"] == "http://127.0.0.1:11434/v1/models"
+    assert status == {"configured": True, "url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:7b-instruct",
+                      "reachable": True, "models": ["nomic-embed-text:latest", "qwen2.5:7b-instruct"]}
+    assert pick_local_model([]) == ""
+    assert pick_local_model(["nomic-embed-text", "llama3.1:8b"]) == "llama3.1:8b"
+    assert pick_local_model(["nomic-embed-text"]) == "nomic-embed-text"
+    assert pick_local_model(["qwen2.5:7b", "llama3.1:8b"], preferred="llama3.1:8b") == "llama3.1:8b"
+
+
+def test_local_llm_status_honours_the_environment(monkeypatch):
+    monkeypatch.setenv("LOCAL_LLM_URL", "http://10.0.0.5:1234/v1/")
+    monkeypatch.setenv("LOCAL_LLM_MODEL", "llama3.2:3b")
+    opener, seen = opener_for({"/models": LOCAL_MODELS})
+    status = local_llm_status(opener=opener, cache=False)
+    assert seen[0]["url"] == "http://10.0.0.5:1234/v1/models"
+    assert status["url"] == "http://10.0.0.5:1234/v1"
+    assert status["model"] == "llama3.2:3b"
+    assert status["configured"] is True
+
+
+def test_local_llm_status_reports_an_unreachable_server(monkeypatch):
+    monkeypatch.setenv("LOCAL_LLM_MODEL", "llama3.1")
+    opener, _ = opener_for({"": OSError("connection refused")})
+    status = local_llm_status(opener=opener, cache=False)
+    assert status == {"configured": False, "url": DEAD_LOCAL_URL, "model": "llama3.1",
+                      "reachable": False, "models": []}
+    opener, _ = opener_for({"/models": {"nope": True}})
+    assert local_llm_status(opener=opener, cache=False)["reachable"] is False
+
+
+def test_default_agent_client_prefers_a_local_llm(monkeypatch):
+    monkeypatch.setattr(remediate, "local_llm_status", lambda *args, **kwargs: {
+        "configured": True, "url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:7b-instruct",
+        "reachable": True, "models": ["qwen2.5:7b-instruct"]})
+    client = default_agent_client()
+    assert isinstance(client, LocalLLMClient) and client.engine == "local"
+    assert client.url == "http://127.0.0.1:11434/v1/chat/completions"
+    assert client.model == "qwen2.5:7b-instruct"
+    monkeypatch.setenv("LOCAL_LLM_API_KEY", "lan-secret")
+    assert default_agent_client().api_key == "lan-secret"
+
+
+def test_default_agent_client_falls_back_to_deepseek_then_nothing(monkeypatch):
+    monkeypatch.setattr(remediate, "local_llm_status", lambda *args, **kwargs: {
+        "configured": False, "url": DEAD_LOCAL_URL, "model": "", "reachable": False, "models": []})
+    assert default_agent_client() is None
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "key-9")
+    client = default_agent_client()
+    assert isinstance(client, DeepSeekClient) and client.engine == "deepseek"
+
+
+def test_agent_uses_a_local_llm_and_records_its_engine():
+    replies = [{"choices": [{"message": message}]} for message in FULL_SCRIPT]
+
+    def opener(request, timeout):
+        assert request.full_url == "http://127.0.0.1:11434/v1/chat/completions"
+        return io.BytesIO(json.dumps(replies.pop(0)).encode())
+
+    client = LocalLLMClient("http://127.0.0.1:11434/v1", "qwen2.5:7b-instruct", opener=opener)
+    runner = SimulatedRunner(asset_record(), "SYN-001")
+    record = run_agent(client, ticket_row(), asset_record(), runner=runner, guidance="patching.md")
+    assert record["status"] == "completed"
+    assert record["engine"] == "local"
+    assert record["model"] == "qwen2.5:7b-instruct"
+    assert record["verified"] is True
+    assert runner.actions == [{"action": "patch", "target": "openssl",
+                               "command": "apt-get install --only-upgrade openssl"}]
+    assert [step["tool"] for step in record["steps"]] == [
+        "inspect_asset", "check_prerequisites", "apply_fix", "verify_fix", "finish"]
+
+
+def test_agent_reports_a_local_llm_that_is_down():
+    def opener(request, timeout):
+        raise OSError("connection refused")
+
+    record = run_agent(LocalLLMClient("http://127.0.0.1:11434/v1", "qwen2.5", opener=opener),
+                       ticket_row(), asset_record())
+    assert record["status"] == "error"
+    assert record["engine"] == "local"
+    assert "local LLM request failed" in record["error"]
+
+
+# --- demo data ------------------------------------------------------------
+def test_demo_dataset_is_a_thousand_assets_and_findings():
+    dataset = dummy_dataset()
+    assert MAX_DEMO == 1000
+    assert len(dataset["assets"]) == 1000 and len(dataset["findings"]) == 1000
+    findings = parse_findings(dataset["findings"])
+    names = {row["name"] for row in dataset["assets"]}
+    assert len(names) == 1000
+    assert {finding.asset for finding in findings} == names
+    assert len({row["ip"] for row in dataset["assets"]}) == 1000
+    assert all(row["source"] == "demo" for row in dataset["assets"])
+    first = dataset["findings"][0]
+    assert first["id"] == "DEMO-0001" and first["asset"] == dataset["assets"][0]["name"]
+    assert first["asset_criticality"] == dataset["assets"][0]["criticality"]
+    assert first["internet_facing"] == dataset["assets"][0]["internet_facing"]
+    assert dummy_dataset() == dataset
+    assert dummy_dataset(5)["findings"][-1]["id"] == "DEMO-0005"
+    assert dummy_dataset(5) != dummy_dataset(5, seed=1)
+    for bad in (0, -1, MAX_DEMO + 1, True, "10", None):
+        with pytest.raises(ValueError):
+            dummy_dataset(bad)
+
+
+def test_demo_cli_writes_json_files(tmp_path):
+    assert demo.main(["--count", "12", "--out", str(tmp_path / "demo")]) == 0
+    rows = json.loads((tmp_path / "demo" / "findings.json").read_text(encoding="utf-8"))
+    assets = json.loads((tmp_path / "demo" / "assets.json").read_text(encoding="utf-8"))
+    assert len(parse_findings(rows)) == 12 and len(assets) == 12
+    assert rows[0]["id"] == "DEMO-0001" and rows[0]["asset"] == assets[0]["name"]
 
 
 # --- workflow endpoints --------------------------------------------------
@@ -505,7 +670,9 @@ def test_overview_reports_agent_and_source_config(tmp_path, server):
     client, _ = server(build_app(tmp_path))
     data = client.call("GET", "/api/overview").data
     assert data["config"]["deepseek"] is False
-    assert data["config"]["sources"] == {"qualys": False, "microsoft": False, "file": True}
+    assert data["config"]["local_llm"] == {"configured": False, "url": DEAD_LOCAL_URL, "model": "",
+                                           "reachable": False, "models": []}
+    assert data["config"]["sources"] == {"qualys": False, "microsoft": False, "file": True, "demo": True}
     assert data["enums"]["sla_days"] == {"1": 7, "2": 30, "3": 90}
     assert data["stats"]["assets"] == 0
 
@@ -675,3 +842,89 @@ def test_csv_export_includes_the_fix_date(tmp_path, server):
     rows = list(csv.DictReader(io.StringIO(export.raw.decode("utf-8"))))
     assert len(rows) == 6
     assert all(row["fix_by"] for row in rows)
+
+
+def test_remediate_with_the_local_engine(tmp_path, server):
+    class FakeLocal(FakeDeepSeek):
+        engine = "local"
+
+        def __init__(self, script):
+            super().__init__(script, model="qwen2.5:7b-instruct")
+
+    app = build_app(tmp_path, local_factory=lambda: FakeLocal(FULL_SCRIPT))
+    client, _ = server(app)
+    client.call("POST", "/api/analyze", {})
+    result = client.call("POST", "/api/tickets/SYN-001/remediate", {"engine": "local"})
+    assert result.status == 200
+    assert result.data["closed"] is True
+    assert result.data["remediation"]["engine"] == "local"
+    assert result.data["remediation"]["model"] == "qwen2.5:7b-instruct"
+    assert result.data["remediation"]["verified"] is True
+    audit = client.call("GET", "/api/audit?limit=1").data["audit"][0]
+    assert audit["target"] == "SYN-001" and "local: completed" in audit["detail"]
+
+
+def test_deepseek_and_local_engines_use_their_own_factories(tmp_path, server):
+    class FakeLocal(FakeDeepSeek):
+        engine = "local"
+
+    app = build_app(tmp_path, deepseek_factory=lambda: FakeDeepSeek(FULL_SCRIPT),
+                    local_factory=lambda: FakeLocal(FULL_SCRIPT))
+    client, _ = server(app)
+    client.call("POST", "/api/analyze", {})
+    remote = client.call("POST", "/api/tickets/SYN-001/remediate", {"engine": "deepseek"})
+    assert remote.status == 200
+    assert remote.data["remediation"]["engine"] == "deepseek"
+    local = client.call("POST", "/api/tickets/SYN-002/remediate", {"engine": "local"})
+    assert local.status == 200
+    assert local.data["remediation"]["engine"] == "local"
+
+
+def test_local_engine_without_a_server_is_reported(tmp_path, server):
+    client, _ = server(build_app(tmp_path))
+    client.call("POST", "/api/analyze", {})
+    missing = client.call("POST", "/api/tickets/SYN-002/remediate", {"engine": "local"})
+    assert missing.status == 409
+    assert missing.data["error"] == ("no local LLM is reachable at " + DEAD_LOCAL_URL + ": start Ollama or set "
+                                     "LOCAL_LLM_URL and LOCAL_LLM_MODEL, then restart the panel")
+    auto = client.call("POST", "/api/tickets/SYN-002/remediate", {})
+    assert auto.status == 200
+    assert auto.data["remediation"]["engine"] == "simulated"
+
+
+def test_demo_source_loads_a_thousand_assets_and_findings(tmp_path, server):
+    client, _ = server(build_app(tmp_path))
+    pulled = client.call("POST", "/api/sources/fetch", {"source": "demo"})
+    assert pulled.status == 200
+    assert pulled.data["source"] == "demo"
+    assert pulled.data["count"] == 1000 == len(pulled.data["findings"])
+    assets = client.call("GET", "/api/assets").data["assets"]
+    assert len(assets) == 1000 and assets[0]["source"] == "demo"
+    audit = client.call("GET", "/api/audit?limit=1").data["audit"][0]
+    assert audit["action"] == "source.fetch" and audit["target"] == "demo"
+    assert "1000 finding(s), 1000 asset(s)" == audit["detail"]
+    small = client.call("POST", "/api/sources/fetch", {"source": "demo", "count": 25})
+    assert small.status == 200 and small.data["count"] == 25
+    assert len(client.call("GET", "/api/findings").data["findings"]) == 25
+    for bad in (0, -5, MAX_DEMO + 1, "lots", True):
+        assert client.call("POST", "/api/sources/fetch", {"source": "demo", "count": bad}).status == 400
+
+
+def test_pipeline_turns_a_thousand_demo_findings_into_tickets(tmp_path, server):
+    client, _ = server(build_app(tmp_path))
+    assert client.call("POST", "/api/sources/fetch", {"source": "demo"}).status == 200
+    result = client.call("POST", "/api/analyze", {})
+    assert result.status == 200
+    assert result.data["run"]["tickets"] == 1000
+    stats = result.data["stats"]
+    assert stats["findings"] == 1000 and stats["assets"] == 1000 and stats["tickets"] == 1000
+    tickets = client.call("GET", "/api/tickets").data["tickets"]
+    assert len(tickets) == 1000
+    assert all(ticket["fix_by"] for ticket in tickets)
+    assert {ticket["urgency"] for ticket in tickets} <= {"1", "2", "3"}
+    detail = client.call("GET", "/api/tickets/DEMO-0001").data
+    assert detail["asset"]["name"] == detail["ticket"]["asset"]
+    assert detail["asset"]["source"] == "demo"
+    closed = client.call("POST", "/api/tickets/DEMO-0001/remediate", {"engine": "simulated"})
+    assert closed.status == 200 and closed.data["closed"] is True
+    assert client.call("GET", "/api/overview").data["stats"]["closed"] == 1

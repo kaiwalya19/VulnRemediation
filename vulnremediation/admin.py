@@ -30,7 +30,9 @@ from urllib.parse import parse_qs, unquote, urlparse
 from . import pipeline
 from .ingest import parse_findings
 from .rag import TfidfRetriever, default_llm
-from .remediate import SimulatedRunner, default_agent_client, deepseek_configured, run_agent
+from .demo import MAX_DEMO, dummy_dataset
+from .remediate import (SimulatedRunner, deepseek_agent_client, deepseek_configured, default_agent_client,
+                       local_agent_client, local_llm_status, run_agent)
 from .sources import (MicrosoftPatchClient, QualysClient, SourceError, asset_row, assets_from_findings,
                       rows_from_text)
 from .store import ASSIGNMENT_GROUPS, PRIORITIES, ROOT, STATUSES, STATUS_FLOW, AdminStore
@@ -191,7 +193,8 @@ class AdminApp:
     """State shared by every request: the store, the password and the session table."""
 
     def __init__(self, store=None, password=None, llm_factory=default_llm, snow_factory=None,
-                 source_factories=None, agent_factory=None, runner_factory=None):
+                 source_factories=None, agent_factory=None, runner_factory=None, local_factory=None,
+                 deepseek_factory=None):
         self.store = store if store is not None else AdminStore(ROOT / "admin_state.json")
         configured = password if password is not None else os.getenv("ADMIN_PASSWORD", "")
         self.default_password = not configured
@@ -200,7 +203,11 @@ class AdminApp:
         self.snow_factory = snow_factory or _servicenow_from_env
         self.source_factories = (source_factories if source_factories is not None
                                  else {"qualys": _qualys_from_env, "microsoft": _microsoft_from_env})
+        # engine "auto" picks a reachable local LLM, then DeepSeek; the other engines are explicit.
         self.agent_factory = agent_factory if agent_factory is not None else default_agent_client
+        self.deepseek_factory = deepseek_factory if deepseek_factory is not None else (
+            deepseek_agent_client if agent_factory is None else agent_factory)
+        self.local_factory = local_factory if local_factory is not None else local_agent_client
         self.runner_factory = runner_factory or _simulated_runner
         self.sessions = {}
         self.failures = {}
@@ -402,10 +409,12 @@ class AdminHandler(BaseHTTPRequestHandler):
                 "llm": _llm_configured(),
                 "servicenow": _servicenow_configured(),
                 "deepseek": deepseek_configured(),
+                "local_llm": local_llm_status(),
                 "sources": {
                     "qualys": "qualys" in self.app.source_factories and _qualys_configured(),
                     "microsoft": "microsoft" in self.app.source_factories and _microsoft_configured(),
                     "file": True,
+                    "demo": True,
                 },
                 "default_password": self.app.default_password,
                 "state_path": str(store.state_path),
@@ -472,8 +481,8 @@ class AdminHandler(BaseHTTPRequestHandler):
         correlation_id = unquote(match["id"])
         payload = self._body()
         engine = str(payload.get("engine") or "auto").strip().lower()
-        if engine not in ("auto", "deepseek", "simulated"):
-            raise ApiError(400, "engine must be auto, deepseek or simulated")
+        if engine not in ("auto", "deepseek", "local", "simulated"):
+            raise ApiError(400, "engine must be auto, deepseek, local or simulated")
         store = self.app.store
         try:
             ticket = store.ticket(correlation_id)
@@ -482,13 +491,18 @@ class AdminHandler(BaseHTTPRequestHandler):
         if ticket.get("status") == "closed":
             raise ApiError(409, "the ticket is already closed")
         client = None
-        if engine in ("auto", "deepseek"):
+        if engine != "simulated":
+            factory = {"auto": self.app.agent_factory, "deepseek": self.app.deepseek_factory,
+                       "local": self.app.local_factory}[engine]
             try:
-                client = self.app.agent_factory()
+                client = factory()
             except (RuntimeError, ValueError) as error:
                 raise ApiError(409, str(error))
             if client is None and engine == "deepseek":
                 raise ApiError(409, "DeepSeek is not configured: set DEEPSEEK_API_KEY")
+            if client is None and engine == "local":
+                raise ApiError(409, f"no local LLM is reachable at {local_llm_status()['url']}: start Ollama or set "
+                                    "LOCAL_LLM_URL and LOCAL_LLM_MODEL, then restart the panel")
         asset = store.asset(ticket.get("asset")) or asset_from_ticket(ticket)
         record = run_agent(client, ticket, asset, runner=self.app.runner_factory(asset, ticket),
                            guidance=ticket.get("description"))
@@ -539,14 +553,22 @@ class AdminHandler(BaseHTTPRequestHandler):
         return {"assets": self.app.store.assets()}
 
     def api_source_fetch(self, match, query):
-        """Pull findings and asset details from Qualys, Microsoft Defender or a pasted file."""
+        """Pull findings and asset details from Qualys, Microsoft Defender, a pasted file or demo data."""
         payload = self._body()
         name = str(payload.get("source") or "").strip().lower()
-        if name not in ("qualys", "microsoft", "file"):
-            raise ApiError(400, "source must be qualys, microsoft or file")
+        if name not in ("qualys", "microsoft", "file", "demo"):
+            raise ApiError(400, "source must be qualys, microsoft, file or demo")
         store = self.app.store
         assets = []
-        if name == "file":
+        if name == "demo":
+            count = payload.get("count")
+            count = MAX_DEMO if count is None else count
+            if isinstance(count, bool) or not isinstance(count, (int, float)) or int(count) != count \
+                    or not 1 <= int(count) <= MAX_DEMO:
+                raise ApiError(400, f"count must be a whole number from 1 to {MAX_DEMO}")
+            pulled = dummy_dataset(int(count))
+            rows, assets = pulled["findings"], pulled["assets"]
+        elif name == "file":
             text = payload.get("text")
             if not isinstance(text, str) or not text.strip():
                 raise ApiError(400, "paste JSON or CSV findings first")

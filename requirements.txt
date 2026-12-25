@@ -3,5 +3,6 @@ scikit-learn
 xgboost
 langchain-core
 pytest
-# optional, for LLM guidance:
+streamlit
+# Optional hosted LLM provider:
 # langchain-anthropic

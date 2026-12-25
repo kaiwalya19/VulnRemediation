@@ -1,86 +1,46 @@
 # VulnRemediation
 
-A reference implementation of an LLM-assisted vulnerability remediation workflow.
+An analyst-reviewed, LLM-assisted vulnerability remediation demo. Import findings from JSON/CSV, filter them, and generate remediation guidance manually or using an automatic filter rule.
 
-> **Scope:** this is a demonstration built on synthetic data. It contains no employer or client code or data, and it is not a production system.
+> **Safety:** recommendations are advisory. This app does not execute patches or shell commands. Automatic mode means automatically generating recommendations for findings that match your chosen filters; it does not mean automatic system changes or ServiceNow writes.
 
-![Workflow](docs/workflow.png)
-
-## How it works
-
-| Stage | Code | In this demo |
-| --- | --- | --- |
-| Ingest | `ingest.py` | Reads a JSON export in place of a live Qualys API |
-| Classify | `models.py` | TF-IDF and logistic regression |
-| Score risk | `models.py` | XGBoost on CVSS, exposure, exploit and asset criticality |
-| Analyze | `rag.py` | LangChain retriever over local notes; optional Claude generation |
-| Assign | `tickets.py` | Builds a ticket; creates it in ServiceNow only with `--send` |
-
-The trigger here is a manual command (or a CI run). Low-confidence classifications, and findings with no matching guidance, go to **Security Triage** for a person to review.
-
-## Quick start
-
-Requires Python 3.10 or later.
+## Launch the interactive app
 
 ```bash
 python -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
+# Windows PowerShell: .venv\\Scripts\\Activate.ps1
 pip install -r requirements.txt
-python -m vulnremediation.pipeline
+streamlit run app.py
 ```
 
-The run prints one line per ticket and writes the full tickets to `tickets.json`.
+Upload a JSON array or CSV file. Required normalized fields are:
+`id`, `title`, `description`, `cvss`, `internet_facing`,
+`exploit_available`, `asset_criticality` (1–5), and `asset`.
 
-## Use your own findings
+CSV accepts common aliases such as `finding_id`, `qid`, `name`,
+`cvss_score`, `hostname`, `ip`, `is_exploitable`, and `criticality`.
+Boolean values may be true/false, yes/no or 1/0. A sample is in
+`data/findings.csv`.
 
-```bash
-python -m vulnremediation.pipeline --findings my_findings.json --out my_tickets.json
-```
+## Manual and automatic recommendation modes
 
-Each record needs `id`, `title`, `description`, `cvss` (0-10), `internet_facing`, `exploit_available` (both true/false), `asset_criticality` (1-5) and `asset`. See `data/findings.json`.
+- **Manual:** select individual findings and click **Generate remediation**.
+- **Automatic by filters:** choose severities and optional internet-facing/exploit filters, then enable **Generate for matching findings**. The app generates recommendations for the matching imported rows during that app session.
+- **Review:** inspect recommendation, knowledge sources, priority and suggested assignment. Export generated recommendations as JSON.
 
-Add remediation notes as `.md` files in `data/knowledge/`.
+## LLM configuration
 
-## Optional: Claude-generated guidance
-
-Without this, the retrieved note is used as the guidance.
-
+By default the app uses local Markdown guidance from `data/knowledge`. To enable Claude:
 ```bash
 pip install langchain-anthropic
-export ANTHROPIC_API_KEY=...
-export LLM_MODEL=...             # a model name available to your account
+# Set ANTHROPIC_API_KEY and LLM_MODEL in your environment before starting Streamlit.
 ```
+Only approved finding data is sent to the configured provider. Review provider retention and data residency terms before using real scanner exports.
 
-This sends finding titles, descriptions and notes to an external API. Do not use it with confidential data without approval.
+## ServiceNow
 
-## Optional: create ServiceNow incidents
-
-```bash
-export SNOW_URL=https://your-dev-instance.service-now.com
-export SNOW_USER=...
-export SNOW_PASSWORD=...
-python -m vulnremediation.pipeline --send
-```
-
-Use a developer instance. `assignment_group` values are group names; your instance may need matching groups. Running twice creates duplicate incidents.
-
-## Tests
-
-```bash
-python -m pytest
-```
-
-GitHub Actions runs the tests and the demo on each push and pull request.
+The existing CLI ServiceNow integration remains explicit opt-in only. The Streamlit workflow does not create incidents or execute remediation. See `docs/PRODUCTION_READINESS.md` before connecting real systems.
 
 ## Limitations
 
-- The classifier and risk model train at startup on rule-generated synthetic data, so their outputs show the flow, not real accuracy.
-- Retrieval returns only the closest note, using keyword similarity.
-- LLM guidance must be verified by a person before use.
-- The ServiceNow client is tested with a fake connection, not a live instance.
-
-## Possible next steps
-
-- A scanner API adapter for ingestion
-- A labeled evaluation set for classification and retrieval
-- Duplicate detection before ticket creation
+The bundled classifier and risk scorer train on synthetic examples and are not calibrated. This is a demonstration, not a production security product. Validate on representative labeled data, add authentication/RBAC, durable persistence, audit logging, approval workflows and security review before deployment.

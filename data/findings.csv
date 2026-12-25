@@ -1,0 +1,4 @@
+id,title,description,cvss,internet_facing,exploit_available,asset_criticality,asset
+CSV-001,Outdated OpenSSL package,Library with known remote code execution needs upgrade,9.8,true,true,5,web-01
+CSV-002,Weak TLS protocol enabled,Server accepts TLS 1.0 connections,5.3,true,false,3,gateway-02
+CSV-003,SQL injection,Web application parameter allows SQL injection,8.6,true,true,4,portal-app

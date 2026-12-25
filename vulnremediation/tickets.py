@@ -1,12 +1,25 @@
 import base64
 import json
 import urllib.request
+from datetime import datetime, timedelta, timezone
 
 TEAMS = {"patching": "Infrastructure", "configuration": "Platform Operations", "application": "Application Security"}
 DEFAULT_THRESHOLDS = {"review_confidence": 0.6, "high_risk": 70, "medium_risk": 40}
 # Fields this demo writes to the ServiceNow incident table. The admin panel stores more
 # metadata on each ticket, so the client filters it out before calling the Table API.
 INCIDENT_FIELDS = ("correlation_id", "short_description", "description", "assignment_group", "urgency", "impact")
+# How many days a ticket of each priority has before its fix date. Kept separate from the
+# settings object so the stored settings shape stays the three risk thresholds.
+SLA_DAYS = {"1": 7, "2": 30, "3": 90}
+
+
+def fix_by(priority, start=None):
+    """Return the date a ticket of this priority should be fixed by, as YYYY-MM-DD."""
+    base = start or datetime.now(timezone.utc)
+    if isinstance(base, str):
+        base = datetime.strptime(base[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    days = SLA_DAYS.get(str(priority), SLA_DAYS["3"])
+    return (base + timedelta(days=days)).strftime("%Y-%m-%d")
 
 
 def build_ticket(finding, category, confidence, risk, text, sources, thresholds=None):
@@ -14,6 +27,8 @@ def build_ticket(finding, category, confidence, risk, text, sources, thresholds=
     needs_review = confidence < limits["review_confidence"] or not sources
     priority = "1" if risk >= limits["high_risk"] else "2" if risk >= limits["medium_risk"] else "3"
     return {
+        "fix_by": fix_by(priority),
+        "sla_days": SLA_DAYS[priority],
         "correlation_id": finding.id,
         "short_description": f"[{finding.id}] {finding.title} on {finding.asset}",
         "description": f"Risk score: {risk}/100\nCategory: {category} ({confidence:.0%})\n"

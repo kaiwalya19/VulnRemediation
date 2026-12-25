@@ -30,8 +30,11 @@ from urllib.parse import parse_qs, unquote, urlparse
 from . import pipeline
 from .ingest import parse_findings
 from .rag import TfidfRetriever, default_llm
+from .remediate import SimulatedRunner, default_agent_client, deepseek_configured, run_agent
+from .sources import (MicrosoftPatchClient, QualysClient, SourceError, asset_row, assets_from_findings,
+                      rows_from_text)
 from .store import ASSIGNMENT_GROUPS, PRIORITIES, ROOT, STATUSES, STATUS_FLOW, AdminStore
-from .tickets import ServiceNowClient
+from .tickets import SLA_DAYS, ServiceNowClient
 
 logger = logging.getLogger("vulnremediation.admin")
 
@@ -53,7 +56,10 @@ ROUTES = [
     ("GET", re.compile(r"^/api/tickets/export$"), "api_tickets_export"),
     ("GET", re.compile(r"^/api/tickets/(?P<id>[^/]+)$"), "api_ticket"),
     ("POST", re.compile(r"^/api/tickets/send$"), "api_tickets_send"),
+    ("POST", re.compile(r"^/api/tickets/(?P<id>[^/]+)/remediate$"), "api_ticket_remediate"),
     ("POST", re.compile(r"^/api/tickets/(?P<id>[^/]+)$"), "api_ticket_update"),
+    ("GET", re.compile(r"^/api/assets$"), "api_assets"),
+    ("POST", re.compile(r"^/api/sources/fetch$"), "api_source_fetch"),
     ("POST", re.compile(r"^/api/analyze$"), "api_analyze"),
     ("GET", re.compile(r"^/api/findings$"), "api_findings"),
     ("POST", re.compile(r"^/api/findings$"), "api_finding_save"),
@@ -103,6 +109,27 @@ def _servicenow_from_env():
     return ServiceNowClient(os.environ["SNOW_URL"], os.environ["SNOW_USER"], os.environ["SNOW_PASSWORD"])
 
 
+def _qualys_configured():
+    return all(os.getenv(name) for name in ("QUALYS_URL", "QUALYS_USER", "QUALYS_PASSWORD"))
+
+
+def _microsoft_configured():
+    return bool(os.getenv("MS_DEFENDER_TOKEN"))
+
+
+def _qualys_from_env():
+    if not _qualys_configured():
+        raise RuntimeError("Qualys is not configured: set QUALYS_URL, QUALYS_USER and QUALYS_PASSWORD")
+    return QualysClient(os.environ["QUALYS_URL"], os.environ["QUALYS_USER"], os.environ["QUALYS_PASSWORD"])
+
+
+def _microsoft_from_env():
+    if not _microsoft_configured():
+        raise RuntimeError("Microsoft Defender is not configured: set MS_DEFENDER_TOKEN")
+    return MicrosoftPatchClient(os.environ["MS_DEFENDER_TOKEN"],
+                                base_url=os.getenv("MS_DEFENDER_URL") or "https://api.security.microsoft.com")
+
+
 def analyze(store, actor="admin", trigger="panel", llm=None):
     """Run the pipeline over the findings in the store and merge the result into it."""
     findings = parse_findings(store.findings())
@@ -141,29 +168,40 @@ def send_tickets(store, ids, client, actor="admin"):
 
 def _read_import(text):
     """Parse a pasted JSON array or CSV export into finding rows."""
-    stripped = text.strip()
-    if stripped.startswith("["):
-        try:
-            rows = json.loads(stripped)
-        except json.JSONDecodeError as error:
-            raise ValueError(f"invalid JSON: {error.msg}") from None
-    else:
-        rows = [dict(row) for row in csv.DictReader(io.StringIO(stripped))]
-    if not isinstance(rows, list) or not rows:
-        raise ValueError("no findings found in the pasted text")
-    return rows
+    return rows_from_text(text)
+
+
+def _simulated_runner(asset, ticket):
+    """Default runner for the remediation agent: simulates the host work, changes nothing."""
+    label = f"{ticket.get('correlation_id')} {ticket.get('short_description') or ''}".strip()
+    return SimulatedRunner(asset, label)
+
+
+def asset_from_ticket(ticket):
+    """Fallback asset record built from ticket fields when no asset export has been loaded."""
+    return asset_row({
+        "name": str(ticket.get("asset") or ticket.get("correlation_id") or "unknown"),
+        "criticality": int(ticket.get("asset_criticality") or 3),
+        "internet_facing": bool(ticket.get("internet_facing")),
+        "source": "ticket", "details": {"note": "built from ticket fields; fetch a source for full details"},
+    })
 
 
 class AdminApp:
     """State shared by every request: the store, the password and the session table."""
 
-    def __init__(self, store=None, password=None, llm_factory=default_llm, snow_factory=None):
+    def __init__(self, store=None, password=None, llm_factory=default_llm, snow_factory=None,
+                 source_factories=None, agent_factory=None, runner_factory=None):
         self.store = store if store is not None else AdminStore(ROOT / "admin_state.json")
         configured = password if password is not None else os.getenv("ADMIN_PASSWORD", "")
         self.default_password = not configured
         self.password = configured or "admin"
         self.llm_factory = llm_factory
         self.snow_factory = snow_factory or _servicenow_from_env
+        self.source_factories = (source_factories if source_factories is not None
+                                 else {"qualys": _qualys_from_env, "microsoft": _microsoft_from_env})
+        self.agent_factory = agent_factory if agent_factory is not None else default_agent_client
+        self.runner_factory = runner_factory or _simulated_runner
         self.sessions = {}
         self.failures = {}
         self.lock = threading.Lock()
@@ -363,6 +401,12 @@ class AdminHandler(BaseHTTPRequestHandler):
             "config": {
                 "llm": _llm_configured(),
                 "servicenow": _servicenow_configured(),
+                "deepseek": deepseek_configured(),
+                "sources": {
+                    "qualys": "qualys" in self.app.source_factories and _qualys_configured(),
+                    "microsoft": "microsoft" in self.app.source_factories and _microsoft_configured(),
+                    "file": True,
+                },
                 "default_password": self.app.default_password,
                 "state_path": str(store.state_path),
                 "knowledge_dir": str(store.knowledge_dir),
@@ -371,6 +415,7 @@ class AdminHandler(BaseHTTPRequestHandler):
                 "statuses": list(STATUSES),
                 "groups": list(ASSIGNMENT_GROUPS),
                 "priorities": list(PRIORITIES),
+                "sla_days": dict(SLA_DAYS),
                 "flow": {status: sorted(targets) for status, targets in STATUS_FLOW.items()},
             },
             "runs": list(reversed(store.runs()[-10:])),
@@ -401,15 +446,16 @@ class AdminHandler(BaseHTTPRequestHandler):
 
     def api_ticket(self, match, query):
         try:
-            return {"ticket": self.app.store.ticket(unquote(match["id"]))}
+            ticket = self.app.store.ticket(unquote(match["id"]))
         except KeyError:
             raise ApiError(404, "No ticket with that id.")
+        return {"ticket": ticket, "asset": self.app.store.asset(ticket.get("asset"))}
 
     def api_ticket_update(self, match, query):
         correlation_id = unquote(match["id"])
         payload = self._body()
-        changes = {key: payload[key] for key in ("status", "assignment_group", "priority", "assignee", "note")
-                   if key in payload}
+        changes = {key: payload[key] for key in
+                   ("status", "assignment_group", "priority", "assignee", "note", "fix_by") if key in payload}
         if not changes:
             raise ApiError(400, "nothing to update")
         try:
@@ -420,6 +466,39 @@ class AdminHandler(BaseHTTPRequestHandler):
             raise ApiError(400, str(error))
         self.app.store.log("admin", "ticket.update", correlation_id, json.dumps(changes, sort_keys=True)[:300])
         return {"ticket": ticket}
+
+    def api_ticket_remediate(self, match, query):
+        """Run the remediation agent for one ticket. A verified run closes the ticket."""
+        correlation_id = unquote(match["id"])
+        payload = self._body()
+        engine = str(payload.get("engine") or "auto").strip().lower()
+        if engine not in ("auto", "deepseek", "simulated"):
+            raise ApiError(400, "engine must be auto, deepseek or simulated")
+        store = self.app.store
+        try:
+            ticket = store.ticket(correlation_id)
+        except KeyError:
+            raise ApiError(404, "No ticket with that id.")
+        if ticket.get("status") == "closed":
+            raise ApiError(409, "the ticket is already closed")
+        client = None
+        if engine in ("auto", "deepseek"):
+            try:
+                client = self.app.agent_factory()
+            except (RuntimeError, ValueError) as error:
+                raise ApiError(409, str(error))
+            if client is None and engine == "deepseek":
+                raise ApiError(409, "DeepSeek is not configured: set DEEPSEEK_API_KEY")
+        asset = store.asset(ticket.get("asset")) or asset_from_ticket(ticket)
+        record = run_agent(client, ticket, asset, runner=self.app.runner_factory(asset, ticket),
+                           guidance=ticket.get("description"))
+        ticket = store.record_remediation(correlation_id, "admin", record)
+        store.log("admin", "ticket.remediate", correlation_id,
+                  f"{record.get('engine')}: {record.get('status')} - {str(record.get('summary') or '')[:160]}")
+        if record.get("status") == "error":
+            raise ApiError(502, record.get("error") or "the remediation agent failed")
+        return {"ticket": ticket, "asset": asset, "remediation": ticket.get("remediation") or record,
+                "closed": ticket.get("status") == "closed"}
 
     def api_tickets_send(self, match, query):
         payload = self._body()
@@ -443,8 +522,8 @@ class AdminHandler(BaseHTTPRequestHandler):
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         if fmt == "csv":
             columns = ["correlation_id", "short_description", "assignment_group", "urgency", "impact", "status",
-                       "risk_score", "confidence", "category", "asset", "cvss", "review_required", "assignee",
-                       "snow_number", "updated_at"]
+                       "fix_by", "risk_score", "confidence", "category", "asset", "cvss", "review_required",
+                       "assignee", "snow_number", "updated_at"]
             buffer = io.StringIO()
             writer = csv.DictWriter(buffer, fieldnames=columns, extrasaction="ignore")
             writer.writeheader()
@@ -454,6 +533,57 @@ class AdminHandler(BaseHTTPRequestHandler):
             return Reply(buffer.getvalue().encode("utf-8"), "text/csv; charset=utf-8", headers)
         headers = {"Content-Disposition": f'attachment; filename="vulnremediation-tickets-{stamp}.json"'}
         return Reply(json.dumps(tickets, indent=2).encode("utf-8"), "application/json; charset=utf-8", headers)
+
+    # --- assets and sources ----------------------------------------------
+    def api_assets(self, match, query):
+        return {"assets": self.app.store.assets()}
+
+    def api_source_fetch(self, match, query):
+        """Pull findings and asset details from Qualys, Microsoft Defender or a pasted file."""
+        payload = self._body()
+        name = str(payload.get("source") or "").strip().lower()
+        if name not in ("qualys", "microsoft", "file"):
+            raise ApiError(400, "source must be qualys, microsoft or file")
+        store = self.app.store
+        assets = []
+        if name == "file":
+            text = payload.get("text")
+            if not isinstance(text, str) or not text.strip():
+                raise ApiError(400, "paste JSON or CSV findings first")
+            try:
+                rows = _read_import(text)
+            except ValueError as error:
+                raise ApiError(400, str(error))
+        else:
+            factory = self.app.source_factories.get(name)
+            if factory is None:
+                raise ApiError(409, f"{name} is not configured")
+            try:
+                client = factory()
+            except (RuntimeError, ValueError) as error:
+                raise ApiError(409, str(error))
+            try:
+                pulled = client.fetch()
+            except SourceError as error:
+                raise ApiError(502, str(error))
+            except (RuntimeError, ValueError) as error:
+                raise ApiError(502, f"{name} fetch failed: {error}")
+            rows = pulled.get("findings") if isinstance(pulled, dict) else None
+            assets = pulled.get("assets") if isinstance(pulled, dict) else None
+            if not isinstance(rows, list) or not isinstance(assets, list):
+                raise ApiError(502, f"{name} returned an unexpected result")
+        if not rows:
+            raise ApiError(422, f"{name} returned no findings")
+        try:
+            findings = store.replace_findings(rows)
+        except ValueError as error:
+            raise ApiError(400, f"{name}: {error}")
+        try:
+            stored = store.merge_assets(assets or assets_from_findings(findings, source=name), source=name)
+        except ValueError as error:
+            raise ApiError(400, f"{name}: {error}")
+        store.log("admin", "source.fetch", name, f"{len(findings)} finding(s), {len(stored)} asset(s)")
+        return {"source": name, "findings": findings, "assets": stored, "count": len(findings)}
 
     # --- analyse ---------------------------------------------------------
     def api_analyze(self, match, query):
@@ -491,6 +621,10 @@ class AdminHandler(BaseHTTPRequestHandler):
             raise ApiError(400, "paste JSON or CSV findings first")
         try:
             findings = self.app.store.replace_findings(_read_import(text))
+        except ValueError as error:
+            raise ApiError(400, str(error))
+        try:
+            self.app.store.merge_assets(assets_from_findings(findings, source="file"))
         except ValueError as error:
             raise ApiError(400, str(error))
         self.app.store.log("admin", "findings.import", f"{len(findings)} finding(s)")

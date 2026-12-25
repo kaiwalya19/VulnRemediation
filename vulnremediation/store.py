@@ -15,7 +15,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .ingest import Finding, finding_row, parse_findings
-from .tickets import DEFAULT_THRESHOLDS, TEAMS
+from .sources import asset_row
+from .tickets import DEFAULT_THRESHOLDS, SLA_DAYS, TEAMS, fix_by
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -34,10 +35,25 @@ NOTE_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]{0,48}\.md$")
 NOTE_LIMIT = 20_000
 AUDIT_LIMIT = 1000
 RUN_LIMIT = 100
+REMEDIATION_LIMIT = 5
 
 
 def _now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _today():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _clean_due(value):
+    """Validate a YYYY-MM-DD fix date."""
+    text = str(value or "").strip()
+    try:
+        datetime.strptime(text, "%Y-%m-%d")
+    except ValueError:
+        raise ValueError("fix_by must be a date like 2026-01-31") from None
+    return text
 
 
 def _stamp(timestamp):
@@ -125,8 +141,8 @@ class AdminStore:
     # --- persistence -----------------------------------------------------
     @staticmethod
     def _blank_state():
-        return {"findings": None, "tickets": [], "audit": [], "runs": [],
-                "settings": dict(DEFAULT_THRESHOLDS), "run_counter": 0}
+        return {"findings": None, "tickets": [], "audit": [], "runs": [], "assets": {},
+                "settings": dict(DEFAULT_THRESHOLDS), "run_counter": 0, "remediation_counter": 0}
 
     def _load(self):
         state = self._blank_state()
@@ -142,10 +158,13 @@ class AdminStore:
                 "tickets": [ticket for ticket in stored.get("tickets") or [] if isinstance(ticket, dict)],
                 "audit": [entry for entry in stored.get("audit") or [] if isinstance(entry, dict)],
                 "runs": [run for run in stored.get("runs") or [] if isinstance(run, dict)],
+                "assets": {name: row for name, row in (stored.get("assets") or {}).items()
+                           if isinstance(name, str) and isinstance(row, dict)},
                 "settings": {**DEFAULT_THRESHOLDS,
                              **{key: value for key, value in (stored.get("settings") or {}).items()
                                 if key in DEFAULT_THRESHOLDS}},
                 "run_counter": int(stored.get("run_counter") or 0),
+                "remediation_counter": int(stored.get("remediation_counter") or 0),
             })
         if state["findings"] is None:
             state["findings"] = self._read_seed()
@@ -209,6 +228,39 @@ class AdminStore:
             self._state["findings"] = self._read_seed()
             self._save()
             return self.findings()
+
+    # --- assets ----------------------------------------------------------
+    def assets(self):
+        with self._lock:
+            return [dict(row) for row in sorted(self._state["assets"].values(), key=lambda row: row.get("name", ""))]
+
+    def asset(self, name):
+        """Return the stored asset record for a name, or None when it has not been fetched."""
+        with self._lock:
+            row = self._state["assets"].get(name)
+            return dict(row) if row else None
+
+    def merge_assets(self, rows, source=None):
+        """Upsert asset records by name. Returns every stored asset, sorted by name."""
+        if not isinstance(rows, list):
+            raise ValueError("assets must be a list of objects")
+        cleaned = []
+        for index, row in enumerate(rows):
+            candidate = dict(row) if isinstance(row, dict) else row
+            if isinstance(candidate, dict) and source and not candidate.get("source"):
+                candidate["source"] = source
+            try:
+                cleaned.append(asset_row(candidate))
+            except ValueError as error:
+                raise ValueError(f"asset row {index + 1}: {error}") from None
+        with self._lock:
+            now = _now()
+            for row in cleaned:
+                if not row["source"]:
+                    row["source"] = source or "file"
+                self._state["assets"][row["name"]] = {**row, "updated_at": now}
+            self._save()
+            return [dict(row) for row in sorted(self._state["assets"].values(), key=lambda row: row.get("name", ""))]
 
     # --- knowledge base --------------------------------------------------
     def notes(self):
@@ -283,21 +335,36 @@ class AdminStore:
                 old = previous.get(record["correlation_id"])
                 history = []
                 if old is None:
+                    priority = str(record.get("urgency", "3"))
                     record.update({"status": "new", "assignee": "", "notes": [], "snow_number": None,
-                                   "manual_assignment": False, "created_at": now})
+                                   "manual_assignment": False, "manual_due": False, "created_at": now,
+                                   "closed_at": None, "remediation": None, "remediations": [],
+                                   "sla_days": SLA_DAYS.get(priority, SLA_DAYS["3"]),
+                                   "fix_by": record.get("fix_by") or fix_by(priority)})
                 else:
                     history = list(old.get("history", []))
+                    priority = str(old.get("urgency", record.get("urgency", "3")))
                     record.update({
                         "status": old.get("status", "new"),
                         "assignee": old.get("assignee", ""),
                         "notes": list(old.get("notes", [])),
                         "snow_number": old.get("snow_number"),
                         "manual_assignment": bool(old.get("manual_assignment")),
+                        "manual_due": bool(old.get("manual_due")),
                         "created_at": old.get("created_at", now),
+                        "closed_at": old.get("closed_at"),
+                        "remediation": old.get("remediation"),
+                        "remediations": list(old.get("remediations", [])),
+                        "sla_days": old.get("sla_days", SLA_DAYS.get(priority, SLA_DAYS["3"])),
+                        "fix_by": old.get("fix_by") or record.get("fix_by") or fix_by(priority),
                     })
                     if record["manual_assignment"]:
                         for key in ("assignment_group", "urgency", "impact"):
                             record[key] = old.get(key, record[key])
+                    priority = str(record.get("urgency", "3"))
+                    record["sla_days"] = SLA_DAYS.get(priority, SLA_DAYS["3"])
+                    if not record["manual_due"]:
+                        record["fix_by"] = fix_by(priority)
                 record["history"] = history + [{"at": now, "actor": actor, "action": "analyzed",
                                                 "detail": f"run #{run_id} ({trigger})"}]
                 record["updated_at"] = now
@@ -349,6 +416,19 @@ class AdminStore:
                 ticket["urgency"] = priority
                 ticket["impact"] = priority
                 ticket["manual_assignment"] = True
+                ticket["sla_days"] = SLA_DAYS[priority]
+                if not ticket.get("manual_due"):
+                    due = fix_by(priority)
+                    if due != ticket.get("fix_by"):
+                        changed.append(f"fix by {ticket.get('fix_by') or 'unset'} -> {due}")
+                    ticket["fix_by"] = due
+            due = changes.get("fix_by")
+            if due is not None:
+                due = _clean_due(due)
+                if due != ticket.get("fix_by"):
+                    changed.append(f"fix by {ticket.get('fix_by') or 'unset'} -> {due}")
+                    ticket["fix_by"] = due
+                    ticket["manual_due"] = True
             assignee = changes.get("assignee")
             if assignee is not None:
                 assignee = str(assignee).strip()[:80]
@@ -378,6 +458,37 @@ class AdminStore:
             ticket["snow_number"] = number
             ticket.setdefault("history", []).append({"at": now, "actor": actor, "action": "sent",
                                                      "detail": f"ServiceNow incident {number}"})
+            ticket["updated_at"] = now
+            self._save()
+            return dict(ticket)
+
+    def record_remediation(self, correlation_id, actor, record):
+        """Attach an agent run to a ticket. A verified, completed run closes the ticket."""
+        if not isinstance(record, dict):
+            raise ValueError("a remediation record must be an object")
+        with self._lock:
+            ticket = self._ticket_locked(correlation_id)
+            now = _now()
+            self._state["remediation_counter"] += 1
+            stored = dict(record)
+            stored["id"] = self._state["remediation_counter"]
+            stored["actor"] = actor
+            runs = ticket.setdefault("remediations", [])
+            runs.append(stored)
+            if len(runs) > REMEDIATION_LIMIT:
+                del runs[:-REMEDIATION_LIMIT]
+            ticket["remediation"] = stored
+            history = ticket.setdefault("history", [])
+            done = stored.get("status") == "completed" and bool(stored.get("verified"))
+            summary = str(stored.get("summary") or "")[:400]
+            action = "remediated" if done else f"remediation.{stored.get('status') or 'failed'}"
+            history.append({"at": now, "actor": actor, "action": action,
+                            "detail": f"{stored.get('engine')}: {summary}"})
+            if done and ticket.get("status") != "closed":
+                ticket["status"] = "closed"
+                ticket["closed_at"] = now
+                history.append({"at": now, "actor": actor, "action": "closed",
+                                "detail": f"verified remediation: {summary}"[:400]})
             ticket["updated_at"] = now
             self._save()
             return dict(ticket)
@@ -440,8 +551,12 @@ class AdminStore:
                 group = ticket.get("assignment_group", "")
                 group_counts[group] = group_counts.get(group, 0) + 1
             risks = [int(ticket.get("risk_score", 0)) for ticket in tickets]
+            today = _today()
+            overdue = sum(1 for ticket in tickets if ticket.get("status") != "closed"
+                          and 0 < len(str(ticket.get("fix_by") or "")) and str(ticket["fix_by"]) < today)
             return {
                 "findings": len(self._state["findings"]),
+                "assets": len(self._state["assets"]),
                 "tickets": len(tickets),
                 "review_queue": sum(1 for ticket in tickets
                                     if ticket.get("review_required") and ticket.get("status") in ("new", "in_review")),
@@ -449,6 +564,8 @@ class AdminStore:
                 "medium_risk": sum(1 for risk in risks if settings["medium_risk"] <= risk < settings["high_risk"]),
                 "low_risk": sum(1 for risk in risks if risk < settings["medium_risk"]),
                 "open": len(tickets) - status_counts.get("closed", 0),
+                "overdue": overdue,
+                "remediated": sum(1 for ticket in tickets if (ticket.get("remediation") or {}).get("status") == "completed"),
                 "sent": status_counts.get("sent", 0),
                 "closed": status_counts.get("closed", 0),
                 "knowledge_notes": len(list(self.knowledge_dir.glob("*.md"))) if self.knowledge_dir.exists() else 0,

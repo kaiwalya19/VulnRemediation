@@ -73,7 +73,9 @@ class Client:
 @pytest.fixture(autouse=True)
 def clean_environment(monkeypatch):
     """Keep credential-dependent behaviour predictable no matter what the developer exported."""
-    for name in ("ADMIN_PASSWORD", "ANTHROPIC_API_KEY", "LLM_MODEL", "SNOW_URL", "SNOW_USER", "SNOW_PASSWORD"):
+    for name in ("ADMIN_PASSWORD", "ANTHROPIC_API_KEY", "LLM_MODEL", "SNOW_URL", "SNOW_USER", "SNOW_PASSWORD",
+                 "DEEPSEEK_API_KEY", "DEEPSEEK_MODEL", "DEEPSEEK_BASE_URL", "QUALYS_URL", "QUALYS_USER",
+                 "QUALYS_PASSWORD", "MS_DEFENDER_TOKEN", "MS_DEFENDER_URL"):
         monkeypatch.delenv(name, raising=False)
 
 

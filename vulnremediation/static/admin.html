@@ -70,6 +70,13 @@ tr.clickable{cursor:pointer}
 .pill.p2{color:var(--warn);border-color:var(--warn)}
 .pill.p3{color:var(--muted)}
 .pill.review{color:var(--purple);border-color:var(--purple)}
+.pill.overdue{color:var(--bad);border-color:var(--bad)}
+.pill.done{color:var(--ok);border-color:var(--ok)}
+.steps{list-style:none;padding:0;margin:0;font-size:12px}
+.steps li{padding:6px 0 6px 14px;border-left:2px solid var(--line);position:relative}
+.steps li::before{content:"";position:absolute;left:-5px;top:10px;width:8px;height:8px;border-radius:50%;background:var(--ok)}
+.steps li.err::before{background:var(--bad)}
+.steps code{font-family:Consolas,monospace;font-size:11px;color:var(--muted)}
 .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px}
 .form-row{display:flex;flex-direction:column;gap:4px;margin-bottom:10px}
 .form-row label{font-size:12px;color:var(--muted)}
@@ -108,12 +115,14 @@ tr.clickable{cursor:pointer}
     <div class="brand">VulnRemediation</div>
     <span class="badge" id="bLlm">LLM off</span>
     <span class="badge" id="bSnow">ServiceNow off</span>
+    <span class="badge" id="bDeepSeek">DeepSeek off</span>
     <button id="btnAnalyze" class="primary">Run pipeline</button>
     <button id="btnLogout">Sign out</button>
   </header>
   <nav id="nav">
     <button data-view="overview" class="active">Overview</button>
     <button data-view="tickets">Tickets</button>
+    <button data-view="sources">Sources</button>
     <button data-view="findings">Findings</button>
     <button data-view="knowledge">Knowledge</button>
     <button data-view="audit">Audit</button>
@@ -134,6 +143,36 @@ tr.clickable{cursor:pointer}
         <button id="btnExportCsv">Export CSV</button>
       </div>
       <div class="panel" id="ticketTable"></div>
+    </section>
+
+    <section class="view" id="view-sources">
+      <h2>Sources</h2>
+      <p class="muted" style="margin-top:-6px">Pull asset details and findings from Qualys or Microsoft Defender, or import a CSV / JSON file. A pull replaces the stored findings and refreshes the asset records the remediation agent works from. Run the pipeline afterwards to create tickets.</p>
+      <div class="grid2">
+        <div class="panel">
+          <h3>Qualys VM API</h3>
+          <p class="muted" id="srcQualys"></p>
+          <button id="btnFetchQualys" class="primary">Fetch from Qualys</button>
+        </div>
+        <div class="panel">
+          <h3>Microsoft Defender (patch data)</h3>
+          <p class="muted" id="srcMs"></p>
+          <button id="btnFetchMs" class="primary">Fetch from Microsoft</button>
+        </div>
+      </div>
+      <div class="panel">
+        <h3>CSV or JSON file</h3>
+        <div class="row" style="margin-bottom:8px">
+          <input type="file" id="srcFile" accept=".json,.csv,application/json,text/csv" style="max-width:320px">
+          <span class="muted" style="font-size:12px">Columns: id, title, description, cvss, internet_facing, exploit_available, asset_criticality, asset</span>
+        </div>
+        <textarea id="srcText" rows="8" placeholder='[{"id":"SCAN-001","title":"...","description":"...","cvss":7.5,"internet_facing":true,"exploit_available":false,"asset_criticality":3,"asset":"web-01"}]'></textarea>
+        <div class="row" style="margin-top:8px"><button id="btnFetchFile" class="primary">Import file</button></div>
+      </div>
+      <div class="panel">
+        <h3>Assets <span class="muted" id="assetCount" style="font-size:12px;font-weight:400"></span></h3>
+        <div id="assetTable"></div>
+      </div>
     </section>
 
     <section class="view" id="view-findings">
@@ -216,7 +255,7 @@ tr.clickable{cursor:pointer}
 "use strict";
 const $ = (id) => document.getElementById(id);
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const state = { overview: null, tickets: [], findings: [], notes: [], currentView: "overview", openTicket: null };
+const state = { overview: null, tickets: [], findings: [], notes: [], assets: [], currentView: "overview", openTicket: null, drawerAsset: null };
 
 function toast(message, kind = "") {
   const node = document.createElement("div");
@@ -282,6 +321,7 @@ function showView(name) {
   document.querySelectorAll(".view").forEach((section) => section.classList.toggle("active", section.id === "view-" + name));
   if (name === "overview") loadOverview();
   if (name === "tickets") loadTickets();
+  if (name === "sources") loadAssets();
   if (name === "findings") loadFindings();
   if (name === "knowledge") loadNotes();
   if (name === "audit") loadAudit();
@@ -290,7 +330,7 @@ function showView(name) {
 
 async function boot() {
   await loadOverview();
-  await Promise.all([loadTickets(), loadFindings(), loadNotes()]);
+  await Promise.all([loadTickets(), loadFindings(), loadNotes(), loadAssets()]);
   showView(state.currentView);
 }
 
@@ -352,10 +392,13 @@ function renderOverview() {
     "<h2>Overview</h2>" +
     '<div class="tiles">' +
       tile(stats.findings, "Findings") +
+      tile(stats.assets, "Assets") +
       tile(stats.tickets, "Tickets") +
       tile(stats.review_queue, "Awaiting review", stats.review_queue ? "warn" : "") +
       tile(stats.high_risk, "High risk", stats.high_risk ? "bad" : "") +
       tile(stats.sent, "Sent to ServiceNow", stats.sent ? "ok" : "") +
+      tile(stats.closed, "Closed", stats.closed ? "ok" : "") +
+      tile(stats.overdue, "Overdue", stats.overdue ? "bad" : "") +
       tile(stats.knowledge_notes, "Knowledge notes") +
     "</div>" +
     '<div class="grid2">' +
@@ -374,10 +417,24 @@ function renderConfig() {
   $("bLlm").className = "badge" + (config.llm ? " on" : "");
   $("bSnow").textContent = config.servicenow ? "ServiceNow on" : "ServiceNow off";
   $("bSnow").className = "badge" + (config.servicenow ? " on" : "");
+  $("bDeepSeek").textContent = config.deepseek ? "DeepSeek on" : "DeepSeek off";
+  $("bDeepSeek").className = "badge" + (config.deepseek ? " on" : "");
+  const sources = config.sources || {};
+  const sla = (state.overview.enums && state.overview.enums.sla_days) || {};
+  $("srcQualys").textContent = sources.qualys ? "Configured (QUALYS_URL, QUALYS_USER, QUALYS_PASSWORD)." :
+    "Not configured: set QUALYS_URL, QUALYS_USER and QUALYS_PASSWORD, then restart the panel.";
+  $("srcMs").textContent = sources.microsoft ? "Configured (MS_DEFENDER_TOKEN)." :
+    "Not configured: set MS_DEFENDER_TOKEN (and MS_DEFENDER_URL if needed), then restart the panel.";
+  $("btnFetchQualys").disabled = !sources.qualys;
+  $("btnFetchMs").disabled = !sources.microsoft;
   $("settingsInfo").innerHTML =
     '<table><tbody>' +
     "<tr><th>LLM guidance</th><td>" + (config.llm ? "configured (ANTHROPIC_API_KEY, LLM_MODEL)" : 'not configured: <span class="muted">deterministic knowledge-base guidance</span>') + "</td></tr>" +
+    "<tr><th>DeepSeek agent</th><td>" + (config.deepseek ? "configured (DEEPSEEK_API_KEY, DEEPSEEK_MODEL)" : 'not configured: <span class="muted">remediation runs scripted and simulated</span>') + "</td></tr>" +
     "<tr><th>ServiceNow</th><td>" + (config.servicenow ? "configured (SNOW_URL, SNOW_USER, SNOW_PASSWORD)" : 'not configured: <span class="muted">sending is disabled</span>') + "</td></tr>" +
+    "<tr><th>Qualys source</th><td>" + (sources.qualys ? "configured (QUALYS_URL, QUALYS_USER, QUALYS_PASSWORD)" : 'not configured') + "</td></tr>" +
+    "<tr><th>Microsoft source</th><td>" + (sources.microsoft ? "configured (MS_DEFENDER_TOKEN)" : 'not configured') + "</td></tr>" +
+    "<tr><th>Fix-by SLA</th><td>P1 " + esc(sla["1"] ?? "?") + " days, P2 " + esc(sla["2"] ?? "?") + " days, P3 " + esc(sla["3"] ?? "?") + " days</td></tr>" +
     "<tr><th>State file</th><td class=\"mono\">" + esc(config.state_path) + "</td></tr>" +
     "<tr><th>Knowledge folder</th><td class=\"mono\">" + esc(config.knowledge_dir) + "</td></tr>" +
     "</tbody></table>" +
@@ -465,6 +522,15 @@ async function loadTickets() {
   }
 }
 
+function isOverdue(ticket) {
+  return ticket.status !== "closed" && !!ticket.fix_by && ticket.fix_by < new Date().toISOString().slice(0, 10);
+}
+
+function dueCell(ticket) {
+  if (!ticket.fix_by) return '<span class="muted">-</span>';
+  return '<span class="pill' + (isOverdue(ticket) ? " overdue" : "") + '">' + esc(ticket.fix_by) + "</span>";
+}
+
 function renderTickets() {
   if (!state.tickets.length) {
     $("ticketTable").innerHTML = '<p class="muted">No tickets match. Run the pipeline or change the filters.</p>';
@@ -479,6 +545,7 @@ function renderTickets() {
       '<td class="mono">' + esc(ticket.correlation_id) + "</td>" +
       '<td><span class="pill ' + esc(ticket.status) + '">' + esc(ticket.status.replace("_", " ")) + "</span>" +
         (ticket.review_required ? ' <span class="pill review">review</span>' : "") + "</td>" +
+      "<td>" + dueCell(ticket) + "</td>" +
       "<td>" + esc(ticket.short_description) + "</td>" +
       "<td>" + esc(ticket.assignment_group) + "</td>" +
       "<td>" + esc(ticket.assignee || "-") + "</td>" +
@@ -486,7 +553,7 @@ function renderTickets() {
       "</tr>";
   }).join("");
   $("ticketTable").innerHTML =
-    "<table><thead><tr><th></th><th>Pri</th><th>ID</th><th>Status</th><th>Summary</th><th>Group</th><th>Assignee</th><th>Risk</th></tr></thead><tbody>" +
+    "<table><thead><tr><th></th><th>Pri</th><th>ID</th><th>Status</th><th>Fix by</th><th>Summary</th><th>Group</th><th>Assignee</th><th>Risk</th></tr></thead><tbody>" +
     rows + "</tbody></table>";
 }
 
@@ -529,6 +596,7 @@ async function openTicket(id) {
   try {
     const result = await api("/api/tickets/" + encodeURIComponent(id));
     drawerTicket = result.ticket;
+    state.drawerAsset = result.asset || null;
   } catch (error) {
     toast(error.message, "err");
     return;
@@ -536,6 +604,56 @@ async function openTicket(id) {
   state.openTicket = id;
   renderDrawer();
   $("drawer").classList.add("open");
+}
+
+function renderRemediation(remediation) {
+  if (!remediation) return '<p class="muted">No remediation run yet.</p>';
+  const steps = (remediation.steps || []).map((step) => {
+    const args = step.arguments && Object.keys(step.arguments).length ? JSON.stringify(step.arguments) : "";
+    const result = step.result || {};
+    const resultText = step.tool === "finish" ? (result.summary || "") :
+      (result.error || result.output || result.evidence ||
+        (Array.isArray(result.checks) ? result.checks.map((check) => check.name + ": " + check.detail).join("; ") : "") ||
+        (result.asset ? "asset record: " + result.asset.name : ""));
+    const bad = result.error || result.ok === false || result.passed === false;
+    return '<li' + (bad ? ' class="err"' : "") + "><strong>" + esc(step.tool) + "</strong> " +
+      '<code>' + esc(String(args).slice(0, 180)) + "</code><br>" + esc(String(resultText).slice(0, 300)) + "</li>";
+  }).join("");
+  const status = remediation.status === "completed" ? '<span class="pill done">completed</span>' :
+    '<span class="pill overdue">' + esc(remediation.status) + "</span>";
+  return '<div class="row" style="margin-bottom:8px">' + status +
+    '<span class="pill">' + esc(remediation.engine) + (remediation.model ? " &middot; " + esc(remediation.model) : "") + "</span>" +
+    (remediation.verified ? '<span class="pill done">verified</span>' : "") +
+    (remediation.id ? '<span class="pill">run #' + esc(remediation.id) + "</span>" : "") +
+    (remediation.duration_ms !== undefined ? '<span class="pill">' + esc(remediation.duration_ms) + " ms</span>" : "") +
+    "</div>" +
+    (remediation.summary ? "<p>" + esc(remediation.summary) + "</p>" : "") +
+    (remediation.error ? '<p style="color:var(--bad)">' + esc(remediation.error) + "</p>" : "") +
+    (steps ? '<ul class="steps">' + steps + "</ul>" : "");
+}
+
+async function startRemediation() {
+  const ticket = drawerTicket;
+  if (!ticket) return;
+  const button = $("dRemediate");
+  const engine = $("dEngine") ? $("dEngine").value : "auto";
+  button.disabled = true;
+  button.textContent = "Agent working...";
+  try {
+    const result = await api("/api/tickets/" + encodeURIComponent(ticket.correlation_id) + "/remediate",
+      { method: "POST", body: { engine } });
+    drawerTicket = result.ticket;
+    state.drawerAsset = result.asset || state.drawerAsset;
+    renderDrawer();
+    toast(result.closed ? "Remediation verified: " + ticket.correlation_id + " closed." :
+      "Remediation ended with status " + result.remediation.status + ".", result.closed ? "ok" : "warn");
+    await loadTickets();
+    await loadOverview();
+  } catch (error) {
+    toast(error.message, "err");
+    await openTicket(ticket.correlation_id);
+    await loadTickets();
+  }
 }
 
 function renderDrawer() {
@@ -553,6 +671,17 @@ function renderDrawer() {
       (entry.detail ? ' <span class="muted">' + esc(entry.detail) + "</span>" : "") + "</li>").join("");
   const sources = (ticket.sources || []).map((source) => '<span class="pill">' + esc(source) + "</span>").join(" ") ||
     '<span class="muted">none matched</span>';
+  const asset = state.drawerAsset;
+  const assetRows = asset ? [
+    ["OS", asset.os], ["IP", asset.ip], ["Owner", asset.owner], ["Environment", asset.environment],
+    ["Criticality", asset.criticality], ["Internet facing", asset.internet_facing ? "yes" : "no"],
+    ["Source", asset.source + (asset.updated_at ? " (" + asset.updated_at + ")" : "")],
+    ["Details", Object.entries(asset.details || {}).map(([key, value]) => key + "=" + value).join(", ")],
+  ].filter((pair) => pair[1] !== "" && pair[1] !== null && pair[1] !== undefined)
+   .map((pair) => "<tr><th>" + esc(pair[0]) + "</th><td>" + esc(pair[1]) + "</td></tr>").join("") : "";
+  const assetPanel = "<h3>Asset</h3>" +
+    (asset ? "<table><tbody>" + assetRows + "</tbody></table>"
+           : '<p class="muted">No asset record stored for ' + esc(ticket.asset) + ". Fetch a source on the Sources page to add asset details.</p>");
   $("drawer").innerHTML =
     '<button class="small" id="drawerClose" style="position:absolute;top:14px;right:14px">Close</button>' +
     "<h2>" + esc(ticket.short_description) + "</h2>" +
@@ -563,13 +692,29 @@ function renderDrawer() {
       (ticket.review_required ? '<span class="pill review">needs review</span>' : "") +
       (ticket.snow_number ? '<span class="pill sent">' + esc(ticket.snow_number) + "</span>" : "") +
       (ticket.manual_assignment ? '<span class="pill">manual routing</span>' : "") +
+      '<span class="pill' + (isOverdue(ticket) ? " overdue" : "") + '">fix by ' + esc(ticket.fix_by || "-") + "</span>" +
     "</div>" +
     '<div class="panel">' +
       "<p><strong>Category:</strong> " + esc(ticket.category) + " &middot; <strong>Risk:</strong> " + esc(ticket.risk_score) +
         "/100 &middot; <strong>Confidence:</strong> " + Math.round((ticket.confidence || 0) * 100) + "%</p>" +
+      "<p><strong>Fix by:</strong> " + esc(ticket.fix_by || "not set") +
+        (ticket.sla_days ? " (SLA " + esc(ticket.sla_days) + " days" + (ticket.manual_due ? ", set manually" : "") + ")" : "") +
+        (isOverdue(ticket) ? ' <span class="pill overdue">overdue</span>' : "") + "</p>" +
       "<p><strong>Matched notes:</strong> " + sources + "</p>" +
       '<pre class="mono" style="white-space:pre-wrap;background:var(--panel2);padding:10px;border-radius:6px;max-height:220px;overflow:auto">' +
         esc(ticket.description) + "</pre>" +
+    "</div>" +
+    '<div class="panel">' + assetPanel + "</div>" +
+    '<div class="panel">' +
+      "<h3>Remediation</h3>" +
+      renderRemediation(ticket.remediation) +
+      (ticket.status === "closed"
+        ? '<p class="muted" style="margin-bottom:0">This ticket is closed. Reopen it from the status dropdown to run the agent again.</p>'
+        : '<div class="row" style="margin-top:10px"><select id="dEngine" style="width:170px" title="Remediation engine">' +
+            '<option value="auto">Engine: auto</option><option value="deepseek">DeepSeek</option>' +
+            '<option value="simulated">Simulated</option></select>' +
+            '<button class="primary" id="dRemediate">Start remediation</button></div>' +
+          '<p class="muted" style="font-size:12px;margin-bottom:0">The agent receives the asset record and the remediation guidance, works through the runner tools, and the ticket closes automatically once the fix is verified. The demo runner only simulates the host work.</p>') +
     "</div>" +
     '<div class="panel">' +
       "<h3>Review</h3>" +
@@ -593,6 +738,7 @@ function renderDrawer() {
   $("drawerClose").addEventListener("click", closeDrawer);
   $("dSave").addEventListener("click", saveDrawer);
   if ($("dSend")) $("dSend").addEventListener("click", sendDrawer);
+  if ($("dRemediate")) $("dRemediate").addEventListener("click", startRemediation);
 }
 function closeDrawer() {
   $("drawer").classList.remove("open");
@@ -657,6 +803,70 @@ function closeModal() {
 $("modal").addEventListener("click", (event) => {
   if (event.target === $("modal")) closeModal();
 });
+// --- sources and assets -------------------------------------------------
+async function loadAssets() {
+  try {
+    const result = await api("/api/assets");
+    state.assets = result.assets;
+  } catch (error) {
+    toast(error.message, "err");
+    return;
+  }
+  renderAssets();
+}
+
+function renderAssets() {
+  $("assetCount").textContent = state.assets.length + " asset(s) in the state file";
+  if (!state.assets.length) {
+    $("assetTable").innerHTML = '<p class="muted">No asset records yet. Fetch a source or import a file.</p>';
+    return;
+  }
+  const rows = state.assets.map((asset) =>
+    "<tr><td>" + esc(asset.name) + "</td><td>" + esc(asset.os || "-") + '</td><td class="mono">' + esc(asset.ip || "-") + "</td>" +
+      "<td>" + esc(asset.owner || "-") + "</td><td>" + esc(asset.environment || "-") + "</td>" +
+      '<td class="mono">' + esc(asset.criticality) + "</td><td>" + (asset.internet_facing ? "yes" : "no") + "</td>" +
+      "<td>" + esc(asset.source || "-") + '</td><td class="mono muted">' +
+      esc(Object.entries(asset.details || {}).map(([key, value]) => key + "=" + value).join(", ")) + "</td></tr>").join("");
+  $("assetTable").innerHTML =
+    "<table><thead><tr><th>Asset</th><th>OS</th><th>IP</th><th>Owner</th><th>Env</th><th>Crit</th><th>Internet</th><th>Source</th><th>Details</th></tr></thead><tbody>" +
+    rows + "</tbody></table>";
+}
+
+async function fetchSource(name, body, button) {
+  const label = button.textContent;
+  button.disabled = true;
+  button.textContent = "Fetching...";
+  try {
+    const result = await api("/api/sources/fetch", { method: "POST", body: Object.assign({ source: name }, body) });
+    state.findings = result.findings;
+    renderFindings();
+    renderAssets();
+    toast("Pulled " + result.count + " finding(s) and " + result.assets.length + " asset(s) from " + name +
+      ". Run the pipeline to create tickets.", "ok");
+    await loadOverview();
+  } catch (error) {
+    toast(error.message, "err");
+  } finally {
+    button.textContent = label;
+    button.disabled = false;
+  }
+}
+
+$("btnFetchQualys").addEventListener("click", () => fetchSource("qualys", {}, $("btnFetchQualys")));
+$("btnFetchMs").addEventListener("click", () => fetchSource("microsoft", {}, $("btnFetchMs")));
+$("btnFetchFile").addEventListener("click", () => fetchSource("file", { text: $("srcText").value }, $("btnFetchFile")));
+$("srcFile").addEventListener("change", () => {
+  const file = $("srcFile").files && $("srcFile").files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    $("srcText").value = String(reader.result || "");
+    toast("Loaded " + file.name + " into the box. Press Import file.", "");
+  };
+  reader.onerror = () => toast("Could not read " + file.name + ".", "err");
+  reader.readAsText(file);
+});
+
 // --- findings -----------------------------------------------------------
 async function loadFindings() {
   try {
